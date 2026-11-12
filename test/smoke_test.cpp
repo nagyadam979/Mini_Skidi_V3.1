@@ -1,0 +1,643 @@
+#include "platform_stubs.hpp"
+#include "../src/main.cpp"
+#include <iostream>
+
+void reset() {
+  Diagnostics.stopTransport();
+  Diagnostics = diagnostic::Log();
+  diagnostic::retained.magic = 0;
+  udpInput.clear(); udpOutput.clear();
+  failUdpSocket = failUdpBind = failUdpSend = false;
+  udpReceiveError = EAGAIN;
+  udpSocketCalls = udpRecvCalls = udpSendCalls = udpCloseCalls = 0;
+  failAttach = failWrite = failDetach = false;
+  leftMotor = InteractiveMotor("left", "forward", "reverse", smoke::PIN_LEFT_IN1,
+                               smoke::PIN_LEFT_IN2, false, smoke::LEFT_RAMP_MS);
+  rightMotor = InteractiveMotor("right", "forward", "reverse", smoke::PIN_RIGHT_IN1,
+                                smoke::PIN_RIGHT_IN2, false, smoke::RIGHT_RAMP_MS);
+  armMotor = InteractiveMotor("arm", "up", "down", smoke::PIN_ARM_IN1,
+                              smoke::PIN_ARM_IN2, false, smoke::ARM_RAMP_MS);
+  bucketServo = InteractiveServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MIN_ANGLE,
+                                 smoke::BUCKET_MAX_ANGLE, smoke::BUCKET_MIN_PULSE_US, smoke::BUCKET_MAX_PULSE_US);
+  forkServo = InteractiveServo("fork", smoke::PIN_FORK_SERVO, smoke::FORK_MIN_ANGLE,
+                               smoke::FORK_MAX_ANGLE, smoke::FORK_MIN_PULSE_US, smoke::FORK_MAX_PULSE_US);
+  Console = MirroredConsole();
+  ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
+  telnetConnected = wifiDisconnectSeen = false;
+  reportedWifiReason = lastWifiDisconnectReason = 0;
+  telnetServer.begins = telnetServer.ends = 0;
+  serialInput = telnetInput = {};
+  Serial = Stream();
+  telnetClient = NetworkClient();
+  WiFi = FakeWiFi();
+  ArduinoOTA = FakeOTA();
+  clockMs = wifiStartedAtMs = 0;
+  faultPinValue = HIGH;
+  faultLevelKnown = lastFaultLow = false;
+  observedFaultEvents = lastFaultEventAtMs = 0;
+  afterCriticalExit = nullptr;
+  ledcReadOverride = -1;
+  padLevelOverride = -1;
+  padInputEnableCalls = 0;
+  attachCalls = detachCalls = ledcReadCalls = ledcReadFreqCalls = 0;
+  for (unsigned i = 0; i < 32; ++i) { pinDuty[i] = 0; pinAttached[i] = false; }
+  electricalEvents.clear();
+  serialSpace = tcpWriteLimit = 128;
+  tcpOutput.clear();
+}
+void command(const char* text) {
+  std::string line(text);
+  handleCommand(line.data());
+}
+void input(const std::string& text) {
+  Serial.feed(text);
+  while (Serial.available()) serviceSerial();
+}
+void stopped() {
+  assert(!anyMotorActive() && !anyServoActive());
+  for (auto pin : {3, 4, 5, 6, 7, 10, 20, 21}) assert(pinDuty[pin] == 0);
+}
+
+void udpControl(const std::string& text, uint32_t address = 0x01020304, uint16_t port = 43210) {
+  sockaddr_in peer = {}; peer.sin_family = AF_INET; peer.sin_addr.s_addr = address; peer.sin_port = htons(port);
+  udpInput.push_back({text, peer});
+}
+bool diagnosticContains(const std::string& fragment) {
+  for (const auto& packet : udpOutput) if (packet.text.find(fragment) != std::string::npos) return true;
+  return false;
+}
+void drainDiagnostics() { for (unsigned i = 0; i < 20; ++i) Diagnostics.pump(); }
+void diagnosticTests() {
+  reset(); Diagnostics.begin(); Diagnostics.startTransport();
+  clockMs = 1000; Diagnostics.pump(); assert(udpOutput.empty()); // No watcher, no heartbeat traffic.
+  udpControl("SKIDI_DIAG KEEP\n"); Diagnostics.pump(); assert(udpOutput.empty());
+  udpControl("SKIDI_DIAG WATCH\n"); Diagnostics.pump();
+  assert(udpOutput.size() <= 4 && diagnosticContains("BOOT "));
+  drainDiagnostics(); assert(diagnosticContains("HEARTBEAT ") && diagnosticContains("COUNTERS "));
+  for (const auto& packet : udpOutput) {
+    unsigned long boot = 0, seq = 0, ms = 0; int consumed = 0;
+    assert(std::sscanf(packet.text.c_str(), "SKIDI_DIAG boot=%lx seq=%lu ms=%lu %n", &boot, &seq, &ms, &consumed) == 3);
+    assert(boot != 0 && seq != 0 && consumed > 0 && packet.text.size() <= 512 && packet.text.back() == '\n');
+    assert(packet.text.find('\n') == packet.text.size() - 1);
+    assert(packet.text.find(smoke::WIFI_STA_PASSWORD) == std::string::npos);
+  }
+  udpOutput.clear(); udpControl("SKIDI_DIAG WATCH\n"); Diagnostics.pump(); assert(udpOutput.empty()); // Renewal is not replay.
+  udpControl("SKIDI_DIAG STOP\n", 99); Diagnostics.pump();
+  Diagnostics.event("STILL_SUBSCRIBED"); Diagnostics.pump(); assert(diagnosticContains("STILL_SUBSCRIBED"));
+  udpControl("SKIDI_DIAG STOP\n"); Diagnostics.pump(); udpOutput.clear();
+  clockMs = 5000; Diagnostics.pump(); assert(udpOutput.empty());
+  udpControl("SKIDI_DIAG WATCH\n", 99); Diagnostics.pump();
+  assert(!udpOutput.empty()); for (const auto& packet : udpOutput) assert(packet.peer.sin_addr.s_addr == 99);
+
+  reset(); Diagnostics.begin(); Diagnostics.startTransport(); clockMs = UINT32_MAX - 999;
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); udpOutput.clear();
+  clockMs = 10000; udpControl("SKIDI_DIAG KEEP\n"); drainDiagnostics(); udpOutput.clear();
+  clockMs = 39999; Diagnostics.pump(); assert(!udpOutput.empty()); udpOutput.clear();
+  clockMs = 40000; Diagnostics.pump(); assert(udpOutput.empty()); // Expiry survives millis wrap.
+  udpControl("SKIDI_DIAG KEEP\n"); Diagnostics.pump(); assert(udpOutput.empty());
+
+  reset(); Diagnostics.begin(); Diagnostics.startTransport();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("HISTORY item=%u", i);
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
+  assert(diagnosticContains("BOOT ") && diagnosticContains("HISTORY item=99"));
+  assert(!diagnosticContains("HISTORY item=0 ") && !diagnosticContains("HISTORY item=0\n"));
+  char summary[384]; Diagnostics.summary(summary, sizeof(summary));
+  assert(std::string(summary).find("overwritten=0 ") == std::string::npos);
+  udpOutput.clear();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("FLOOD item=%u", i);
+  failUdpSend = true; const auto sendsBefore = udpSendCalls; Diagnostics.pump();
+  assert(udpSendCalls - sendsBefore <= 4 && udpOutput.empty());
+  failUdpSend = false; drainDiagnostics(); clockMs = 1000; drainDiagnostics();
+  assert(diagnosticContains("COUNTERS "));
+  Diagnostics.summary(summary, sizeof(summary));
+  assert(std::string(summary).find("send_drops=0 ") == std::string::npos);
+  assert(std::string(summary).find("replay_lost=0 ") == std::string::npos);
+
+  reset(); Diagnostics.begin(); Diagnostics.startTransport();
+  failUdpSend = true; udpControl("SKIDI_DIAG WATCH\n"); Diagnostics.pump();
+  assert(udpSendCalls == 1 && udpOutput.empty());
+  const auto failedBoot = udpLastAttempt;
+  assert(failedBoot.find("BOOT ") != std::string::npos);
+  clockMs = 9; drainDiagnostics(); assert(udpSendCalls == 1);
+  clockMs = 10; failUdpSend = false; drainDiagnostics();
+  assert(udpOutput.front().text == failedBoot); // Boot pending survives failure.
+  udpOutput.clear(); Diagnostics.event("RETRY_ORIGINAL"); failUdpSend = true;
+  Diagnostics.pump(); const auto original = udpLastAttempt; const auto failedCalls = udpSendCalls;
+  clockMs = 19; drainDiagnostics(); assert(udpSendCalls == failedCalls);
+  clockMs = 20; failUdpSend = false; Diagnostics.pump();
+  assert(udpOutput.front().text == original); // Original history seq/time is retried.
+  Diagnostics.summary(summary, sizeof(summary));
+  assert(std::string(summary).find("last_send_errno=" + std::to_string(EAGAIN)) != std::string::npos);
+  udpOutput.clear(); Diagnostics.priority("URGENT_RETRY"); failUdpSend = true;
+  Diagnostics.pump(); const auto failedUrgent = udpLastAttempt;
+  clockMs = 30; failUdpSend = false; Diagnostics.pump();
+  assert(udpOutput.front().text == failedUrgent); // Urgent record survives failure too.
+  drainDiagnostics(); udpOutput.clear();
+  Diagnostics.event("BLOCKED_HISTORY"); failUdpSend = true; Diagnostics.pump();
+  clockMs = 31; failUdpSend = false; Diagnostics.priority("NEW_OTA_ERROR_PRIORITY"); Diagnostics.pump();
+  assert(udpOutput.front().text.find("NEW_OTA_ERROR_PRIORITY") != std::string::npos); // New urgent bypasses history backoff.
+  drainDiagnostics(); udpOutput.clear();
+  Diagnostics.event("LOST_WHILE_BLOCKED"); failUdpSend = true; Diagnostics.pump();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("BLOCKED_FLOOD item=%u", i);
+  clockMs = 41; failUdpSend = false; drainDiagnostics();
+  assert(!diagnosticContains("LOST_WHILE_BLOCKED") && diagnosticContains("BLOCKED_FLOOD item=99"));
+  Diagnostics.summary(summary, sizeof(summary)); assert(std::string(summary).find("replay_lost=0 ") == std::string::npos);
+
+  for (const auto& expected : {std::pair<esp_reset_reason_t, const char*>{ESP_RST_USB, "USB"},
+                             {ESP_RST_JTAG, "JTAG"}, {ESP_RST_EFUSE, "EFUSE"},
+                             {ESP_RST_PWR_GLITCH, "PWR_GLITCH"}, {ESP_RST_CPU_LOCKUP, "CPU_LOCKUP"}}) {
+    reset(); fakeResetReason = expected.first; Diagnostics.begin(); Diagnostics.startTransport();
+    udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
+    assert(diagnosticContains("reset=" + std::to_string(expected.first) + "(" + expected.second + ")"));
+  }
+  fakeResetReason = ESP_RST_POWERON;
+
+  reset(); Diagnostics.begin(); Diagnostics.startTransport();
+  for (const std::string& invalid : {std::string("SKIDI_DIAG WATCH"), std::string("SKIDI_DIAG WATCH\r\n"),
+       std::string("SKIDI_DIAG WATCH\n\0", 18), std::string(1024, 'x'), std::string("SKIDI_DIAG KEEP\n"), std::string("SKIDI_DIAG STOP\n")}) udpControl(invalid);
+  const auto receivedBefore = udpRecvCalls; Diagnostics.pump();
+  assert(udpRecvCalls - receivedBefore == 2 && udpInput.size() == 4 && udpOutput.empty());
+  drainDiagnostics(); Diagnostics.summary(summary, sizeof(summary));
+  assert(std::string(summary).find("rejected=6 ") != std::string::npos);
+  udpReceiveError = EIO; Diagnostics.pump(); udpReceiveError = EAGAIN;
+  Diagnostics.summary(summary, sizeof(summary)); assert(std::string(summary).find("rx_errors=1 ") != std::string::npos);
+
+  reset(); Diagnostics.begin(); failUdpSocket = true; Diagnostics.startTransport(); Diagnostics.startTransport();
+  assert(udpSocketCalls == 1);
+  clockMs = 1000; failUdpSocket = false; failUdpBind = true; Diagnostics.startTransport(); assert(udpCloseCalls == 1);
+  clockMs = 2000; failUdpBind = false; Diagnostics.startTransport();
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); assert(diagnosticContains("socket_failed") && diagnosticContains("bind_failed"));
+
+  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless(); Diagnostics.loopEntered();
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); udpOutput.clear();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("BACKLOG item=%u", i);
+  ArduinoOTA.start(); assert(!udpOutput.empty() && udpOutput.front().text.find("OTA_START") != std::string::npos); stopped();
+  udpOutput.clear(); clockMs = 300; ArduinoOTA.progress(100, 1000);
+  drainDiagnostics(); assert(diagnosticContains("OTA_PROGRESS bytes=100 total=1000 elapsed_ms=300"));
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("BACKLOG item=%u", i);
+  clockMs = 400; WiFi.event(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, {{36}});
+  udpOutput.clear(); clockMs = 1300; ArduinoOTA.error(OTA_CONNECT_ERROR);
+  assert(!udpOutput.empty() && udpOutput.front().text.find("OTA_ERROR error=2(CONNECT) phase=transfer") != std::string::npos);
+  assert(udpOutput.front().text.find("wifi_reason=36") != std::string::npos);
+  drainDiagnostics(); assert(diagnosticContains("event_ms=400"));
+  udpOutput.clear(); clockMs = 1310; ArduinoOTA.error(OTA_END_ERROR);
+  assert(!udpOutput.empty());
+  assert(udpOutput.front().text.find("error=4(END) phase=transfer bytes=100 total=1000 elapsed_ms=1310") != std::string::npos);
+  assert(diagnostic::readRetained().stage == 4 && diagnostic::readRetained().bytes == 100);
+  const auto previousBoot = diagnostic::readRetained().boot;
+  Diagnostics.stopTransport(); Diagnostics = diagnostic::Log(); fakeResetReason = ESP_RST_SW; clockMs = 0;
+  Diagnostics.begin(); Diagnostics.startTransport(); udpOutput.clear();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("AFTER_BOOT item=%u", i);
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
+  assert(diagnosticContains("rtc_valid=1") && diagnosticContains("prev_ota_stage=4 prev_bytes=100 prev_total=1000"));
+  assert(diagnostic::readRetained().boot != previousBoot);
+  diagnostic::retained.bytes ^= 1; // Even paired byte/total corruption cannot cancel in FNV.
+  diagnostic::retained.total ^= 1;
+  Diagnostics.stopTransport(); Diagnostics = diagnostic::Log(); Diagnostics.begin(); Diagnostics.startTransport(); udpOutput.clear();
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); assert(diagnosticContains("rtc_valid=0"));
+
+  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
+  ArduinoOTA.start(); clockMs = 500; ArduinoOTA.progress(1000, 1000);
+  udpOutput.clear(); ArduinoOTA.endCallback(); assert(!udpOutput.empty()); assert(udpOutput.front().text.find("OTA_END") != std::string::npos);
+  udpOutput.clear(); clockMs = 9000; ArduinoOTA.error(OTA_AUTH_ERROR);
+  assert(udpOutput.front().text.find("error=0(AUTH) phase=prestart bytes=0 total=0 elapsed_ms=0") != std::string::npos);
+  udpOutput.clear(); clockMs = 9500; ArduinoOTA.error(OTA_BEGIN_ERROR);
+  assert(!udpOutput.empty());
+  assert(udpOutput.front().text.find("error=1(BEGIN) phase=prestart bytes=0 total=0 elapsed_ms=0") != std::string::npos);
+  stopped();
+
+  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.event("HISTORY item=%u", i);
+  udpControl("SKIDI_DIAG WATCH\n"); // Subscription still pending when the OTA callback runs.
+  ArduinoOTA.error(OTA_AUTH_ERROR);
+  assert(!udpOutput.empty() && udpOutput.front().text.find("OTA_ERROR") != std::string::npos);
+
+  reset(); Diagnostics.begin(); Diagnostics.startTransport();
+  for (unsigned i = 0; i < 100; ++i) Diagnostics.wifiEvent(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, 36);
+  clockMs = 1000; udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
+  assert(diagnosticContains("wifi_queue_drops=92"));
+  // Large transport counters remain visible in COUNTERS, without truncating its tail.
+  udpOutput.clear(); Diagnostics.consoleDrop(UINT32_MAX); Diagnostics.consoleTransportDrop(true, UINT32_MAX);
+  Diagnostics.consoleTransportDrop(false, UINT32_MAX); clockMs = 2000; drainDiagnostics();
+  assert(diagnosticContains("console_drop_bytes=4294967295") && diagnosticContains("tcp_drop_bytes=4294967295"));
+  assert(diagnosticContains("text_truncated=0 rx_errors=0 socket_errors=0"));
+  reset();
+}
+
+void motorDriverTests() {
+  reset(); command("motor arm up 100 100");
+  assert(ledcReadCalls == 1 && ledcReadFreqCalls == 1);
+  clockMs = 50; serviceSafety(); assert(pinDuty[4] == 255 && ledcReadCalls == 1);
+  serviceSafety(); assert(ledcReadCalls == 1); // Same millisecond is too soon to sample.
+  clockMs = 51; serviceSafety(); assert(ledcReadCalls == 2);
+  for (clockMs = 52; clockMs < 100; ++clockMs) serviceSafety();
+  serviceSafety(); stopped(); assert(ledcReadCalls == 2 && ledcReadFreqCalls == 2);
+  printStatus(); for (unsigned i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("stage=start mode=pwm pin=4 cmd=0 reg=0 expected=0 freq=0 expected_freq=0 pad=0 idle_pad=0") != std::string::npos);
+  assert(Serial.output.find("stage=target mode=pwm pin=4 cmd=255 reg=256 expected=256 freq=20000 expected_freq=20000 pad=1 idle_pad=0") != std::string::npos);
+  assert(Serial.output.find("stage=stop dir=up elapsed_ms=100 cmd=255 target=255 target_sampled=1") != std::string::npos);
+  assert(Serial.output.find("sample=target reg=256 freq=20000 pad=1 idle_pad=0 sample_ms=51 zero=1 detach=1") != std::string::npos);
+  assert(Serial.output.find("stage=last_pulse") != std::string::npos);
+
+  // A command may reach its target immediately before expiry, without a settled sample.
+  reset(); command("motor left forward 100 51");
+  clockMs = 50; serviceSafety(); clockMs = 51; serviceSafety(); stopped();
+  assert(ledcReadCalls == 1);
+  for (unsigned i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("cmd=255 target=255 target_sampled=0 sample=start") != std::string::npos);
+
+  reset(); clockMs = UINT32_MAX - 50; command("motor right forward 100 100");
+  clockMs = UINT32_MAX; serviceSafety(); clockMs = 0; serviceSafety();
+  assert(ledcReadCalls == 2 && rightMotor.isActive());
+  ledcReadOverride = 123; printStatus(); assert(!ledcFailureLatched && rightMotor.isActive());
+  clockMs = 49; serviceSafety(); stopped();
+  for (unsigned i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("stage=status mode=pwm pin=7 cmd=255 reg=123") != std::string::npos);
+
+  reset(); faultPinValue = LOW; serviceSafety(); assert(observedFaultEvents == 1);
+  for (unsigned i = 0; i < 1000; ++i) serviceSafety();
+  assert(observedFaultEvents == 1 && !anyMotorActive());
+  faultPinValue = HIGH; serviceSafety(); printStatus();
+  for (unsigned i = 0; i < 40; ++i) Console.flush();
+  const auto asserted = Serial.output.find("event=ASSERTED");
+  assert(asserted != std::string::npos && Serial.output.find("event=ASSERTED", asserted + 1) == std::string::npos);
+  assert(Serial.output.find("event=CLEARED observed=1") != std::string::npos);
+  assert(Serial.output.find("connection unverified") != std::string::npos);
+
+  reset(); command("motor left forward 100 100"); clockMs = 50; serviceSafety();
+  clockMs = 51; faultPinValue = LOW; serviceSafety(); stopped();
+  assert(observedFaultEvents == 1 && electricalEvents.back() != "log");
+  for (unsigned i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("stage=stop") < Serial.output.find("event=ASSERTED"));
+
+  reset(); command("motor right forward 100 100");
+  onFaultFalling(); onFaultFalling(); serviceSafety(); stopped();
+  assert(observedFaultEvents == 1 && !faultPending()); // Coalesced ISR edges are one observation.
+  command("motor arm up"); stopped(); // The same-loop safety guard remains active.
+  for (unsigned i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("level=HIGH event=SHORT_PULSE observed=1") != std::string::npos);
+  onFaultFalling(); serviceSafety(); assert(observedFaultEvents == 2);
+
+  reset(); afterCriticalExit = onFaultFalling; serviceSafety();
+  assert(faultPending() && observedFaultEvents == 0); // IRQ immediately after atomic consume survives.
+  serviceSafety(); assert(!faultPending() && observedFaultEvents == 1);
+}
+
+
+void levelProbeTests() {
+  // The PWM path must enable the pad input buffer, or every pad readback lies.
+  reset(); command("motor arm up 100 100");
+  assert(padInputEnableCalls == 1);
+  clockMs = 100; serviceSafety(); stopped();
+
+  // A pad stuck low while the LEDC register reads FULL ON is the case the
+  // register-only diagnostics could not see.
+  reset(); padLevelOverride = 0; command("motor arm up 100 100");
+  clockMs = 50; serviceSafety(); clockMs = 51; serviceSafety();
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("stage=target mode=pwm pin=4 cmd=255 reg=256 expected=256 "
+                            "freq=20000 expected_freq=20000 pad=0 idle_pad=0") != std::string::npos);
+  clockMs = 100; serviceSafety(); stopped();
+
+  // level: static digitalWrite drive, no LEDC channel at all.
+  reset(); command("level arm up");
+  assert(armMotor.isActive() && attachCalls == 0 && padInputEnableCalls == 0);
+  assert(pinDuty[smoke::PIN_ARM_IN1] == HIGH && pinDuty[smoke::PIN_ARM_IN2] == LOW);
+  assert(!pinAttached[smoke::PIN_ARM_IN1] && ledcReadCalls == 0);
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("MOTOR arm up: mode=level target=255/255, timeout=3000 ms")
+         != std::string::npos);
+  assert(Serial.output.find("stage=start mode=level pin=4 cmd=255 reg=0 expected=0 freq=0 "
+                            "expected_freq=0 pad=1 idle_pad=0") != std::string::npos);
+  clockMs = smoke::LEVEL_DEFAULT_DURATION_MS - 1; serviceSafety();
+  assert(armMotor.isActive() && pinDuty[smoke::PIN_ARM_IN1] == HIGH);
+  clockMs = smoke::LEVEL_DEFAULT_DURATION_MS; serviceSafety();
+  stopped(); assert(allOutputsReleased() && detachCalls == 0);
+
+  reset(); command("level arm down 5000");
+  assert(pinDuty[smoke::PIN_ARM_IN2] == HIGH && pinDuty[smoke::PIN_ARM_IN1] == LOW);
+  clockMs = 5000; serviceSafety(); stopped();
+
+  // The probe obeys every existing stop, fault, servo and OTA guard.
+  reset(); command("level left forward"); assert(leftMotor.isActive());
+  command("stop left"); stopped();
+  reset(); command("level right reverse"); command("stop all"); stopped();
+  reset(); command("level arm up"); faultPinValue = LOW; serviceSafety(); stopped();
+  reset(); command("servo bucket 90"); command("level arm up");
+  assert(bucketServo.isActive() && !anyMotorActive() && pinDuty[smoke::PIN_ARM_IN1] == 0);
+  command("stop all"); stopped();
+  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  ArduinoOTA.start(); command("level arm up"); stopped(); ArduinoOTA.error(1);
+
+  // A running probe refuses new commands and keeps the same 1000 ms cooldown.
+  reset(); command("level arm up 1000");
+  command("motor arm up 100 200"); command("level arm down");
+  assert(armMotor.isActive() && pinDuty[smoke::PIN_ARM_IN1] == HIGH && attachCalls == 0);
+  clockMs = 1000; serviceSafety(); stopped();
+  clockMs = 1999; command("level arm up"); stopped();
+  clockMs = 2000; command("level arm up"); assert(armMotor.isActive());
+  command("stop arm"); stopped();
+
+  for (auto bad : {"level", "level arm", "level bogus up", "level arm sideways",
+                   "level left up", "level arm forward", "level arm up 0",
+                   "level arm up 5001", "level arm up -1", "level arm up 100 extra"}) {
+    reset(); command(bad); stopped();
+    assert(attachCalls == 0 && pinDuty[smoke::PIN_ARM_IN1] == 0);
+  }
+}
+
+int main() {
+  diagnosticTests();
+  motorDriverTests();
+  levelProbeTests();
+  for (auto ending : {"\r", "\n", "\r\n"}) {
+    reset();
+    input(std::string("MoToR left forward 20") + ending);
+    assert(leftMotor.isActive() && attachCalls == 1);
+    clockMs = 25; serviceSafety(); assert(pinDuty[5] == 25);
+    clockMs = 50; serviceSafety(); assert(pinDuty[5] == 51);
+    clockMs = 499; serviceSafety(); assert(leftMotor.isActive());
+    clockMs = 500; serviceSafety(); stopped();
+    assert(Serial.output.empty()); // No blocking output while the pulse is powered.
+    for (int i = 0; i < 40; ++i) Console.flush();
+    assert(Serial.output.find("timeout=500 ms") != std::string::npos);
+    assert(electricalEvents.back() == "log");
+  }
+  reset(); input("motor left forwardx\b\r"); assert(leftMotor.isActive());
+  reset(); input("motor arm upx\x7f 20 100\n");
+  clockMs = 50; serviceSafety(); assert(pinDuty[4] == 51);
+  clockMs = 100; serviceSafety(); stopped();
+
+  for (const std::string& bad : {std::string("motor left forward\0evil\n", 24),
+                                std::string("motor left forward\xff\n"),
+                                std::string(110, 'x') + "\n"}) {
+    reset(); input(bad); stopped(); assert(attachCalls == 0);
+    command("motor right forward");
+    input(bad); stopped();
+    for (int i = 0; i < 40; ++i) Console.flush(); assert(Serial.output.find("rejected") != std::string::npos);
+  }
+  for (auto bad : {"motor left forward 20 0", "motor left forward 20 1001",
+                   "motor left forward 101 100", "motor arm up 101 100",
+                   "motor arm up 20 3001", "motor arm up 20", "motor left forward 20 -1",
+                   "motor left forward 20 100 extra", "motor left forward 99999999999999999999999"}) {
+    reset(); command(bad); stopped(); assert(attachCalls == 0);
+  }
+  reset(); Serial.feed(std::string(1000, 'x')); serviceSerial();
+  assert(Serial.position == 32); // Flood work bound.
+  reset(); command("motor left forward 25 1000");
+  for (clockMs = 50; clockMs < 1000; clockMs += 50) {
+    serviceSafety();
+    command("motor left reverse 25 1000");
+    command("motor left forward 25 1000");
+    assert(attachCalls == 1 && leftMotor.isActive());
+  }
+  serviceSafety(); stopped();
+  command("motor left forward"); stopped();
+  clockMs = 1999; command("motor left forward"); stopped();
+  clockMs = 2000; command("motor left forward"); assert(leftMotor.isActive());
+  command("stop left"); command("motor left reverse"); stopped();
+  clockMs = 3000; command("motor left reverse 20");
+  clockMs = 3050; serviceSafety(); assert(pinDuty[5] == 0 && pinDuty[6] == 51);
+
+  reset(); clockMs = UINT32_MAX - 49; command("motor arm up 20 100");
+  clockMs = 0; serviceSafety(); assert(armMotor.isActive() && pinDuty[4] == 51);
+  clockMs = 50; serviceSafety(); stopped(); // millis wraparound.
+
+  reset(); command("motor left forward"); command("motor right forward");
+  command("motor arm up"); faultPinValue = LOW;
+  input("motor left reverse\n"); stopped();
+  assert(attachCalls == 3);
+  reset(); command("motor left forward"); onFaultFalling();
+  Serial.feed("motor right forward\n"); loop(); stopped();
+  assert(attachCalls == 1); // A short fault edge also wins over pending motor input.
+
+  for (int failure = 0; failure < 3; ++failure) {
+    reset();
+    if (failure == 0) failAttach = true;
+    if (failure == 1) failWrite = true;
+    command("motor left forward");
+    if (failure == 2) {
+      clockMs = 50; serviceSafety();
+      failWrite = true; clockMs = 500; serviceSafety();
+    }
+    assert(ledcFailureLatched); stopped();
+    unsigned prior = attachCalls;
+    failAttach = failWrite = false;
+    command("motor right forward"); assert(attachCalls == prior); stopped();
+  }
+  reset(); command("motor left forward"); clockMs = 50; serviceSafety();
+  failDetach = true; command("stop all");
+  assert(ledcFailureLatched && pinAttached[5]);
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("STOP all acknowledged") == std::string::npos);
+  assert(Serial.output.find("FAILED") != std::string::npos);
+  failWrite = true;
+  const auto otaBefore = ArduinoOTA.handles;
+  const auto wifiBefore = WiFi.begins;
+  wirelessReady = true;
+  loop();
+  assert(!allOutputsReleased());
+  assert(ArduinoOTA.handles == otaBefore && WiFi.begins == wifiBefore);
+  failWrite = false;
+  auto beforeRetry = detachCalls;
+  serviceSafety(); assert(detachCalls > beforeRetry);
+  failDetach = false; serviceSafety(); assert(!pinAttached[5]);
+  command("motor right forward"); stopped();
+
+  reset(); command("motor left forward 20"); clockMs = 50; serviceSafety();
+  assert(pinDuty[5] == 51);
+  failWrite = failDetach = true; command("stop all");
+  assert(pinDuty[5] == 51 && !allOutputsReleased() && ledcFailureLatched);
+  wirelessReady = true;
+  loop(); assert(ArduinoOTA.handles == 0 && WiFi.begins == 0);
+  unsigned startsBefore = attachCalls;
+  command("motor right forward"); assert(attachCalls == startsBefore);
+  failWrite = failDetach = false; serviceSafety(); stopped();
+  assert(allOutputsReleased());
+
+  reset(); setup(); stopped();
+  assert(clockMs == 0 && WiFi.begins == 1 && !wirelessReady);
+  assert(WiFi.powerSets == 1 && WiFi.txPower == 34);
+  input("motor left forward\r"); assert(leftMotor.isActive());
+  WiFi.state = WL_CONNECTED; clockMs = 50; loop();
+  assert(ArduinoOTA.handles == 0 && !wirelessReady);
+  clockMs = 500; loop(); stopped(); assert(wirelessReady && ArduinoOTA.handles == 1);
+  ArduinoOTA.start(); assert(otaInProgress); command("motor right forward"); stopped();
+  ArduinoOTA.error(1); assert(!otaInProgress); stopped();
+  reset(); setup();
+  assert(!WiFi.autoReconnect && !WiFi.persist && WiFi.modeValue == WIFI_STA);
+  assert(WiFi.configuredSSID == smoke::WIFI_STA_SSID && WiFi.configuredPassword == smoke::WIFI_STA_PASSWORD);
+  clockMs = smoke::WIFI_RETRY_INTERVAL_MS - 1; loop(); assert(WiFi.begins == 1);
+  for (unsigned attempt = 1; attempt <= 4; ++attempt) {
+    clockMs = attempt * smoke::WIFI_RETRY_INTERVAL_MS;
+    loop(); assert(!wirelessReady && WiFi.begins == attempt + 1); stopped();
+    assert(WiFi.powerSets == WiFi.begins && WiFi.txPower == smoke::WIFI_TX_POWER_QUARTER_DBM);
+  }
+  input("motor left forward\r"); assert(leftMotor.isActive());
+  const auto retriesBefore = WiFi.begins;
+  clockMs += smoke::WIFI_RETRY_INTERVAL_MS;
+  serviceWireless(); assert(WiFi.begins == retriesBefore); // Even overdue, no radio work powered.
+  serviceSafety(); stopped();
+  WiFi.state = WL_CONNECTED; loop(); assert(wirelessReady);
+  assert(telnetServer.begins == 1 && ArduinoOTA.begins == 1);
+  telnetConnected = true; telnetClient.online = true;
+  command("motor right forward");
+  telnetInput.length = 5; // Stale partial TCP input must be discarded.
+  Serial.feed("motor arm up\n");
+  const auto startsBeforeLoss = attachCalls;
+  WiFi.state = 0;
+  WiFi.event(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, {{36}});
+  loop(); assert(!wirelessReady && !telnetConnected && !telnetClient.online);
+  stopped(); assert(attachCalls == startsBeforeLoss && telnetInput.length == 0);
+  assert(telnetServer.ends == 1 && ArduinoOTA.ends == 1);
+  const auto disconnectedAt = wifiStartedAtMs;
+  clockMs = disconnectedAt + smoke::WIFI_RETRY_INTERVAL_MS - 1;
+  loop(); assert(WiFi.begins == retriesBefore);
+  clockMs = disconnectedAt + smoke::WIFI_RETRY_INTERVAL_MS;
+  loop(); assert(WiFi.begins == retriesBefore + 1);
+  WiFi.state = WL_CONNECTED; loop();
+  assert(wirelessReady && telnetServer.begins == 2 && ArduinoOTA.begins == 2); stopped();
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("36 (STA_LEAVING)") != std::string::npos);
+  assert(Serial.output.find(smoke::WIFI_STA_PASSWORD) == std::string::npos);
+
+  reset(); WiFi.state = WL_CONNECTED; wirelessReady = true; telnetConnected = true; telnetClient.online = true;
+  telnetClient.feed("motor right forward\r\n"); serviceTelnet();
+  assert(rightMotor.isActive());
+  clockMs = 50; serviceSafety(); telnetClient.online = false; serviceTelnet(); stopped();
+
+  reset(); command("motor left forward");
+  for (int i = 0; i < 100; ++i) command("help");
+  assert(Serial.output.empty());
+  clockMs = 500; loop(); stopped();
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.size() < 4200);
+  assert(Serial.output.find("output truncated") != std::string::npos);
+  for (int absentSpace : {0, -1}) {
+    reset(); serialSpace = absentSpace; telnetClient.online = true;
+    tcpWriteLimit = 7; // Partial TCP writes must retain the remaining bytes.
+    for (int i = 0; i < 200; ++i) {
+      Console.println("remote-console-still-responsive");
+      for (int j = 0; j < 8; ++j) Console.flush();
+    }
+    assert(tcpOutput.size() == 200 * std::strlen("remote-console-still-responsive\n"));
+    Console.println("last-response");
+    for (int j = 0; j < 8; ++j) Console.flush();
+    assert(tcpOutput.find("last-response\n") != std::string::npos);
+  }
+  reset(); telnetClient.online = true; tcpWriteLimit = -1;
+  for (int i = 0; i < 200; ++i) {
+    Console.println("serial-console-still-responsive"); Console.flush();
+  }
+  assert(Serial.output.size() > 4096);
+  Console.println("last-response"); Console.flush();
+  assert(Serial.output.find("last-response\n") != std::string::npos);
+  reset(); setup(); stopped(); assert(attachCalls == 0 && allOutputsReleased());
+  for (auto bad : {"servo", "servo bucket", "servo bucket -1", "servo bucket 181",
+                   "servo fork -1", "servo fork 181", "servo bucket 90 extra", "servo arm 90",
+                   "servo fork 90.5", "servo bucket stop"}) {
+    command(bad); stopped(); assert(attachCalls == 0);
+  }
+  input("SeRvO bucket 90\r\n");
+  assert(bucketServo.isActive() && pinDuty[20] == 1229 && !allOutputsReleased());
+  assert(pinFrequency[20] == 50 && pinResolution[20] == 14);
+  command("motor left forward"); command("servo fork 90"); command("servo bucket 120");
+  assert(attachCalls == 1 && !anyMotorActive() && !forkServo.isActive());
+  clockMs = 999; serviceSafety(); assert(bucketServo.isActive());
+  clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
+  clockMs = 1999; command("servo bucket 120"); stopped();
+  clockMs = 2000; command("servo bucket 120"); assert(pinDuty[20] == 1229);
+  clockMs = 2250; serviceSafety(); assert(pinDuty[20] == 1297); // 105deg / 1583us.
+  clockMs = 2500; serviceSafety(); assert(pinDuty[20] == 1365); // 120deg / 1666us.
+  command("stop all"); stopped();
+  command("servo fork 60"); assert(pinDuty[21] == 1092); // First target directly:1333us.
+  otaInProgress = true; command("servo fork off"); stopped(); // Release is always available.
+  command("servo bucket 90"); stopped(); otaInProgress = false;
+  command("motor left forward"); assert(leftMotor.isActive());
+  assert(pinFrequency[5] == 20000 && pinResolution[5] == 8);
+  const auto beforeServoBusy = attachCalls; command("servo fork 90");
+  assert(attachCalls == beforeServoBusy && !anyServoActive()); command("stop all"); stopped();
+
+  reset(); clockMs = UINT32_MAX - 499; command("servo fork 90");
+  clockMs = 0; serviceSafety(); assert(forkServo.isActive());
+  clockMs = 500; serviceSafety(); stopped();
+  reset(); command("servo bucket 90"); faultPinValue = LOW;
+  input("servo fork 90\n"); stopped(); assert(attachCalls == 1);
+  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  command("servo bucket 90"); ArduinoOTA.start(); stopped();
+  command("servo fork 90"); stopped(); ArduinoOTA.error(1); stopped();
+  reset(); WiFi.state = WL_CONNECTED; wirelessReady = telnetConnected = telnetClient.online = true;
+  telnetClient.feed("servo fork 90\r"); serviceTelnet(); assert(forkServo.isActive());
+  telnetClient.online = false; serviceTelnet(); stopped();
+  reset(); WiFi.state = WL_CONNECTED; wirelessReady = true;
+  command("servo bucket 90"); WiFi.state = 0;
+  Serial.feed("servo fork 90\n"); loop(); stopped(); assert(attachCalls == 1);
+
+  for (int failure = 0; failure < 3; ++failure) {
+    reset();
+    if (failure == 0) failAttach = true;
+    if (failure == 1) failWrite = true;
+    command("servo bucket 90");
+    if (failure == 2) {
+      clockMs = 1000; serviceSafety(); clockMs = 2000; command("servo bucket 120");
+      failWrite = true; clockMs = 2250; serviceSafety();
+    }
+    assert(ledcFailureLatched); stopped();
+    failWrite = failAttach = false;
+    const auto beforeFailedStart = attachCalls;
+    command("servo fork 90"); command("motor left forward");
+    assert(attachCalls == beforeFailedStart); stopped();
+  }
+  reset(); command("servo fork 90"); failWrite = failDetach = true;
+  command("servo fork off"); assert(pinDuty[21] == 1229 && !allOutputsReleased());
+  assert(ledcFailureLatched);
+  wirelessReady = true; loop(); assert(ArduinoOTA.handles == 0);
+  for (int i = 0; i < 40; ++i) Console.flush();
+  assert(Serial.output.find("signal off acknowledged") == std::string::npos);
+  assert(Serial.output.find("FAILED") != std::string::npos);
+  failWrite = failDetach = false; serviceSafety(); stopped(); assert(allOutputsReleased());
+
+  for (const std::string& name : {std::string("left"), std::string("right"), std::string("arm")}) {
+    const bool arm = name == "arm";
+    const int pin = arm ? smoke::PIN_ARM_IN1 : (name == "left" ? smoke::PIN_LEFT_IN1 : smoke::PIN_RIGHT_IN1);
+    const std::string base = "motor " + name + (arm ? " up" : " forward");
+    for (bool explicitDuty : {false, true}) {
+      reset();
+      const uint32_t duration = explicitDuty ? (arm ? 3000 : 1000) : (arm ? 1000 : 500);
+      command((base + (explicitDuty ? " 100 " + std::to_string(duration) : "")).c_str());
+      assert(anyMotorActive());
+      clockMs = 25; serviceSafety(); assert(pinDuty[pin] == 127);
+      clockMs = 50; serviceSafety(); assert(pinDuty[pin] == 255);
+      clockMs = duration - 1; serviceSafety(); assert(anyMotorActive() && pinDuty[pin] == 255);
+      clockMs = duration; serviceSafety(); stopped(); assert(allOutputsReleased());
+    }
+    for (auto invalidDuty : {" 101 100", " 0 100"}) {
+      reset(); command((base + invalidDuty).c_str()); stopped(); assert(attachCalls == 0);
+    }
+  }
+  for (const std::string& name : {std::string("bucket"), std::string("fork")}) {
+    const int pin = name == "bucket" ? smoke::PIN_BUCKET_SERVO : smoke::PIN_FORK_SERVO;
+    for (int angle : {0, 180}) {
+      reset(); command(("servo " + name + " " + std::to_string(angle)).c_str());
+      assert(anyServoActive() && pinDuty[pin] == (angle == 0 ? 819 : 1638));
+      clockMs = 999; serviceSafety(); assert(anyServoActive());
+      clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
+    }
+    for (auto angle : {"-1", "181"}) {
+      reset(); command(("servo " + name + " " + angle).c_str()); stopped(); assert(attachCalls == 0);
+    }
+  }
+
+  for (bool mismatch : {false, true}) {
+    reset();
+    WiFi.failPowerSet = !mismatch;
+    WiFi.mismatchPowerReadback = mismatch;
+    setup();
+    for (int i = 0; i < 40; ++i) Console.flush();
+    assert(Serial.output.find("ERROR WiFi TX power") != std::string::npos);
+    assert(Serial.output.find("TX=failed/78") != std::string::npos);
+    stopped();
+  }
+  std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP and bounded output\n";
+}

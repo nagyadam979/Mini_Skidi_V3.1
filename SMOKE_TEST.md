@@ -1,0 +1,425 @@
+# Mini Skidi V3.1 – kézi motor-smoke teszt
+
+A firmware USB-s soros vagy WiFi-s **nyers TCP** konzolról külön vezérli a bal,
+jobb és karmot, valamint a kanál- és villaszervót. Bekapcsoláskor nincs automatikus
+mozgás vagy szervó-PWM; a GPIO20/21 jelvezeték LOW. A LED és GPIO0 nem inicializálódik.
+
+## Fordítás és ellenőrzés
+
+A `platformio.ini` az eredeti pioarduino **55.03.38-1** kiadás URL-jét rögzíti,
+Arduino-ESP32 **3.3.8** maggal; nem függ egy kézzel átírt helyi platformverziótól.
+
+```sh
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
+python3 test/run_smoke_tests.py
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p monitor_test.py
+```
+
+A hostteszt a tényleges `src/main.cpp` parserét és motorlogikáját fordítja C++17-tel,
+helyettesített platform-I/O-val, AddressSanitizer/UndefinedBehaviorSanitizer mellett.
+Ellenőrzi a sorvégeket, hibás bemenetet, szervóimpulzusokat és kölcsönös kizárást,
+rámpát, timeoutot, ismételt parancsokat,
+időszámláló-túlcsordulást, faultot, LEDC-hibákat, a `level` statikus szintpróbát,
+a pad-visszaolvasást és a WiFi/OTA/TCP kezelési sorrendet.
+Az ideiglenes fordítási fájlokat automatikusan eltávolítja. A build és a hostteszt
+nem igazolja a bekötést, a fizikai PWM-jelet, a nyomatékot vagy a hardver mozgását;
+a hoszton a pad-szint is szimulált érték.
+
+USB-s feltöltés és konzol (a portot előbb a `pio device list` paranccsal ellenőrizd):
+
+```sh
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-smoke -t upload --upload-port /dev/cu.usbmodem101
+~/.platformio/penv/bin/pio device monitor -p /dev/cu.usbmodem101 -b 115200 --echo
+```
+
+## Konzolparancsok
+
+Enter küldi a parancsot: **CR, LF és CRLF** egyaránt elfogadott. A kis- és nagybetű
+nem számít; Backspace és Delete törli az utolsó karaktert. A sor legfeljebb 95
+karakteres. Bináris/NUL/Telnet-vezérlőbájt vagy túl hosszú sor globális STOP-ot okoz,
+és a teljes sort eldobja a következő sorvégig. A TCP-klienshez `nc` használható;
+a firmware Telnet-protokoll-egyeztetést nem valósít meg.
+
+```text
+motor left forward
+motor right reverse
+motor arm up
+motor left forward 20 500
+motor right reverse 100 1000
+motor arm up 100 2000
+motor arm down 20 1500
+level arm up
+level arm up 5000
+level left forward 3000
+stop left
+stop right
+stop arm
+stop all
+status
+help
+```
+
+| Motor | Alapérték | Maximum |
+|---|---|---|
+| Bal / jobb hajtás | 100%, 500 ms | 100%, 1000 ms |
+| Kar | 100%, 1000 ms | 100%, 3000 ms |
+
+A felhasználó megerősítette, hogy minden beépített DC-motor 6 V-os; a meglévő
+motortáp 5 V. A 100% duty a rendelkezésre álló teljes meghajtást kéri, nem emeli
+a tápfeszültséget. Számok nélkül is 100% az alapérték; kisebb duty explicit megadható.
+
+A hajtásnál egy opcionális szám a duty, kettő a duty és az időtartam. A karhoz
+vagy egyik számot se add meg, vagy mindkettőt. Nulla időtartam nem engedélyezett.
+
+**Futó motor új indítási vagy irányváltási parancsot nem fogad:** az eredeti impulzus
+határideje nem hosszabbodik. Leállás után ugyanaz a motor 1000 ms pihenőt tart;
+csak ezután fogad új parancsot. Az irányváltáshoz előbb állítsd le a motort, várd
+ki a pihenőt, majd adj új parancsot. A külön motorok egymástól függetlenek.
+
+## Szervók: kanál és villa
+
+```text
+servo bucket 90
+servo bucket off
+servo fork 90
+servo fork off
+stop all
+```
+
+`bucket`: MG90S, GPIO20; `fork`: SG90, GPIO21. A kiadható szoftveres szög **0–180°**.
+Egy parancs legfeljebb **1000 ms-ig** ad jelet, utána automatikusan leválasztja;
+ugyanaz a szervó új parancs előtt 1000 ms pihenőt tart. Futó parancs nem hosszabbítható
+ismétléssel. Egyszerre egy szervó próbálható, és szervójel mellett DC-motor nem indul;
+aktív DC-motor mellett szervóparancs nem indul. A `stop all` minden DC-motort leállít
+és mindkét szervójelet leválasztja. A `servo ... off` mindig kérhető.
+
+Az **első cél azonnali pozícióparancs**, mert a mechanikai helyzet ismeretlen; az első
+mozgás rámpája nem garantált. Később a firmware az utolsó kiadott jelből 500 ms alatt
+rámpáz az új célhoz. Ez becsült parancsérték, nincs szög-visszamérés; kikapcsolt jel
+mellett a mechanika elmozdulhat. A jel leválasztása **nem tápmegszakítás**, és nem
+garantál tartónyomatékot vagy annak megszűnését.
+
+PWM: 50 Hz, 14 bit. A core 3.3.8 frekvencia/felbontás alapján külön LEDC-timert
+választ a 20 kHz-es DC-jeltől. Szervónként külön kalibrálható a `BUCKET_*` és `FORK_*`
+szöghatár és impulzushossz az `include/smoke_config.hpp` fájlban. Az alap 1000–2000 µs
+impulzusskála változatlan: 0° = 1000 µs, 90° = 1500 µs, 180° = 2000 µs.
+A korábbi 60–120° parancslimit ebből csak körülbelül 1333–1666 µs-ot használt;
+a 0–180° parancs most a teljes 1000–2000 µs skálát használja. A szoftveres szög
+nem bizonyít ugyanekkora fizikai elfordulást: a konkrét szervó és mechanika
+végállásai továbbra is mérés alapján kalibrálandók.
+A fault, TCP/WiFi-szakadás, OTA és LEDC-hibaretesz a szervókra is érvényes.
+
+## WiFi és OTA
+
+A robot akkumulátorról is kizárólag az `include/secrets.hpp`-ben megadott helyi
+hálózatra csatlakozik (minta: `include/secrets.example.hpp`; a fájl nincs verziókezelve). Nincs saját hozzáférési pont
+vagy külön háttérkeresés. Ha a kapcsolat nem jön létre vagy megszakad, 30 másodperces
+időközzel újrapróbálkozik; az USB-konzol közben használható. A TCP és OTA a kapcsolat
+helyreállásakor újraindul. A WiFi-műveletek megvárják a motorok PWM-leválasztását;
+álló motorok mellett a loop röviden átadja a CPU-t az ütemezőnek.
+
+A maximális WiFi-adóteljesítmény 8,5 dBm; ezzel ezen a panelen a csatlakozás
+ellenőrizve. Az `include/smoke_config.hpp` `WIFI_TX_POWER_QUARTER_DBM` értéke
+(negyed-dBm egységben: 34) mérés alapján kalibrálható, ha a kapcsolat vagy a
+szükséges hatótáv indokolja.
+
+```sh
+nc mini-skidi-v31.local 23
+```
+
+A konzol induláskor a WiFi API visszatérési státuszát, csatlakozáskor az IP-címet,
+új hibakódnál annak számát és nevét írja ki; nincs ismétlődő hálózati naplóáradat.
+A `36 (STA_LEAVING)` önmagában nem bizonyít hibás jelszót.
+
+Egyszerre egy távoli kliens fogadható. Az észlelt TCP-szakadás minden motort leállít;
+észrevétlen hálózati kimaradáskor a véges impulzus akkor is lejár. A naplózás
+korlátozott pufferből, rövid, nem blokkoló írásokkal történik. Nem olvasó vagy
+hiányzó kliensnél naplósorok elveszhetnek; az egyik kapcsolat nem tarthatja fel a másikat.
+A `status` a kiadott PWM duty-t és az aktuális vagy utolsó impulzus
+regiszterdiagnosztikáját mutatja; motorfordulatot vagy fizikai kimeneti jelet nem mér.
+
+```sh
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ota -t upload
+```
+
+OTA hostname: `mini-skidi-v31.local`. A jelszót a firmware az `include/secrets.hpp`
+`MINI_SKIDI_OTA_PASSWORD` értékéből, a feltöltés a `secrets.ini`-ből veszi (minta:
+`secrets.ini.example`); a kettőnek egyeznie kell. Az első feltöltés USB-n
+szükséges. A firmware az OTA kezelését már a hitelesítés és flash-előkészítés előtt
+elhalasztja, amíg minden motor PWM-kimenetét sikeresen leválasztotta. OTA közben
+motorparancs tiltott; OTA-hiba után sincs automatikus mozgás.
+
+## Vezeték nélküli hibamonitor
+
+A diagnosztikai firmware feltöltése után a `monitor.py` külön UDP-csatornán figyeli
+az ESP-t. Nem foglalja el a TCP-konzolt, nem indít motort vagy szervót, és nem tölt
+fel firmware-t. Python 3 standard library szükséges, külön csomag nem kell.
+
+```sh
+python3 monitor.py --host mini-skidi-v31.local --log /tmp/mini-skidi-debug.log
+```
+
+Ha a névfeloldás nem működik, `--host <az ESP IP-címe>` használható.
+Több hálózati interfésznél a `--bind <a gép helyi WiFi IPv4-címe>` választja ki a
+forráscímet. A `--duration 30` harminc másodperc után kilép; egyébként Ctrl-C állítja
+le. A meglévő naplóhoz **hozzáfűz**, nem írja felül; a szülőkönyvtárnak léteznie kell.
+Minden bejegyzést rögtön fájlba és terminálra ír (ez nem garantál fizikai lemezre
+szinkronizálást egy gépleállás előtt). A monitor csak az aktuálisan feloldott ESP-cím
+UDP 3233-as portjáról fogad protokollhelyes, legfeljebb 512 bájtos eseményeket.
+
+A monitor bekapcsolja a megfigyelést: `SKIDI_DIAG WATCH` azonnal a cím feloldásakor,
+majd 10 másodpercenként; `SKIDI_DIAG KEEP` 5 másodpercenként. Egyetlen megfigyelő van.
+Kilépéskor `SKIDI_DIAG STOP` kérést küld. Ha ez elveszik vagy a számítógép leáll,
+30 másodpercnyi megújítás nélküli idő után lejár az ESP megfigyelési munkamenete,
+és megszűnik a periodikus diagnosztikai küldés. A korlátozott helyi eseménytörténet
+megmarad; nincs saját WiFi-hozzáférési pont és nincs folyamatos műsorszórás.
+
+A fájl sorai: **gazdagép UTC időbélyeg, HOST vagy DEVICE, JSON-kódolt szöveg**.
+A DEVICE szöveg a teljes eredeti eseménysor visszaállítható reprezentációja; a
+vezérlőkarakterek escape formában maradnak, ezért nem vezérelhetik a terminált.
+A fájl nem önálló JSON/JSONL formátum. Az ESP eseményeinek fejléce:
+
+```text
+SKIDI_DIAG boot=1234abcd seq=42 ms=12345 HEARTBEAT ...
+```
+
+- `boot`: az adott indulás azonosítója; megváltozása újraindulást jelez.
+- `seq`: az esemény 32 bites sorszáma, az előzmények visszajátszásakor változatlan.
+- `ms`: az ESP indulástól számított 32 bites milliszekunduma, nem UTC idő.
+- `BOOT`, `WIFI`, `HEARTBEAT`, `COUNTERS`, `OTA`: indulási, kapcsolati, állapot-, számláló- és OTA-események;
+  a konzolüzenetek is megjelennek a diagnosztikai események között.
+
+Az állapotmezők értelmezése:
+
+| Esemény / mező | Mit mutat? |
+|---|---|
+| `BOOT reset`, `build`, `core` | Az ESP által jelentett reset oka számmal/névvel, a fordítás és Arduino core azonosítása. |
+| `BOOT rtc_valid`, `prev_*` | Érvényes-e az előző OTA RTC-összegzése; előző indulás, OTA-szakasz, bájtok, teljes méret, eltelt idő, hiba. Érvénytelen RTC esetén a nullák nem bizonyítanak hibamentes előzményt. |
+| `WIFI_EVENT event_ms`, `reason`, `disconnects`, `status`, `rssi` | Az eredeti WiFi-callback ideje indulástól számított ms-ban (a fejléc `ms` mezője a későbbi naplózás ideje), az esemény oka és kódja, szakadásszámláló, naplózáskori API-státusz és RSSI dBm-ben. Levált állapotban az RSSI nem megbízható kapcsolati mérés. |
+| `HEARTBEAT heap`, `min_heap`, `largest` | Szabad heap, indulás óta mért minimum és legnagyobb szabad 8 bites memóriablokk, bájtban. |
+| `loop_gap_ms`, `loop_gap_max_ms` | Az utolsó loop-jelentkezés óta eltelt idő és az észlelt maximum; OTA alatti hosszú érték lehet a core blokkoló feltöltésének következménye. |
+| `ota_stage`, `prev_ota_stage` | 0: nyugalmi, 1: indult, 2: adatátvitel, 3: befejeződött, 4: hiba. |
+| `OTA_PROGRESS bytes`, `total`, `elapsed_ms`, `rate_Bps` | Fogadott bájtok, várt összméret, OTA kezdete óta eltelt idő és átlagos bájt/másodperc. |
+| `stall_ms`, `ota_stall_ms`, `callback_gap_max_ms` | Utolsó bájtváltozás óta eltelt idő, illetve a progressz-callbackek közt észlelt leghosszabb idő. Callback nélkül az OTA-mérőszámok frissítése is szünetelhet. |
+| `OTA_ERROR`, `OTA_END`, `phase` | A core hibája kóddal/névvel vagy befejezés. `phase=prestart`: AUTH/BEGIN hiba az `onStart` előtt; a nulla bájt/időtartam ekkor nem mért adat, nem az előző feltöltés eredménye. `phase=transfer`: a firmware által már megfigyelt feltöltés. A CONNECT/RECEIVE hibát követő másodlagos END hiba ugyanennek az átvitelnek a bájt- és időadatait őrzi meg. |
+| `COUNTERS overwrite`, `send_drops`, `last_send_errno`, `wifi_queue_drops`, `replay_lost`, `text_truncated`, `rx_errors`, `socket_errors` | RAM-történet felülírásai, sikertelen helyi UDP-küldési próbák és a legutóbbi ilyen hiba errno-kódja, WiFi eseménysor túlcsordulása, visszajátszásból kiesett események, csonkított eseményszövegek, váratlan UDP-vételi és socket-nyitási hibák. A sikeres helyi küldés nem igazolja a hálózati kézbesítést. |
+| `COUNTERS console_drop_bytes`, `serial_drop_bytes`, `tcp_drop_bytes` | Külön számlálók: konzolpuffer/formázás során elveszett bájtok, illetve az USB-soros és TCP-kimenetre át nem adott bájtok. Ezek nem azonosak a diagnosztikai UDP-csomagvesztéssel. |
+| `rejected` | A firmware által elutasított diagnosztikai UDP-kérések száma; a HOST elutasítási összegzés ettől külön, a monitorhoz beérkező csomagokra vonatkozik. |
+
+A HOST sorok mutatják a feloldott cím változását, a névfeloldás hibáját/helyreállását,
+az öt másodpercig hiányzó érvényes csomagokat és a vétel helyreállását. A címfeloldást
+10 másodpercenként ismétli; hiba esetén megtartja az előző IP-t. A késlekedő rendszeres
+névfeloldás nem blokkolja a csomagkezelést vagy a kilépést. A sorszámugrás **hiányt vagy
+sorrendcserét** jelez, nem bizonyít resetet; a később beérkező hiányzó csomagot külön
+jelzi. A visszajátszás duplikátumait indulásonként 2048 sorszámnyi ablakban szűri,
+legfeljebb nyolc indulás adatait tartja. Ezen belül egy régi indulás késői csomagját
+nem jelenti újabb resetként. A 32 bites sorszámátfordulást kezeli; legalább 2³¹
+kihagyott esemény után új monitorindítás szükséges az egyértelmű sorrendhez.
+
+OTA vizsgálathoz hagyd futni a monitort, és másik terminálból indítsd a feltöltést:
+
+```sh
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ota -t upload
+```
+
+Őrizd meg a feltöltő normál kimenetét is a monitor naplója mellett. A feltöltő
+részletes `-d` opciója jelszót is kiírhat, ezért a szokásos OTA-kimenetet használd.
+Az OTA kezdet/progressz/hiba/vég eseményei a feltöltési callbackekből is küldhetők,
+amikor a fő loop az OTA műveletben van; a hitelesítés és a core `onStart` előtti
+műveletei nem rendelkeznek ugyanilyen firmware-callback láthatósággal.
+
+**A WiFi-kimaradás alatt az ESP nem tud vezeték nélkül jelenteni.** A legutóbbi
+64 RAM-eseményt új megfigyelési munkamenetkor visszajátssza, amíg azokat újabbak nem
+írják felül. A BOOT esemény külön pillanatképe ezen kívül megmarad az adott induláson
+belül, és friss WATCH esetén akkor is elküldi, ha már kiesett a gyűrűpufferből.
+Átmeneti helyi UDP-küldési hibánál a küldendő esemény és eredeti sorszáma megmarad,
+és legalább 10 ms után újrapróbálkozik. Ez a BOOT- és sürgős OTA-eseményekre is igaz;
+az új OTA-vég/hiba esemény a korábbi történet előtt kap küldési lehetőséget. Hosszabb
+elakadás közben az új események továbbra is felülírhatják a 64 elemű történetet; ezt
+a `replay_lost` számlálja. A `send_drops` sikertelen próbákat számol, nem bizonyított
+végleges eseményvesztést. A normál KEEP/WATCH megújítás nem ismétli a teljes történetet. A kis, ellenőrzőösszeggel
+védett `RTC_NOINIT` összegzés a korábbi OTA állapotát a támogatott újraindulásokon át
+őrizheti, de teljes áramtalanítás és egyes resetfajták ezt elveszíthetik. UDP-n a kézbesítés nem garantált;
+a naplóhiányból önmagában nem dönthető el, hogy rádiós szakadás, táp/reset,
+firmware-elakadás vagy csomagvesztés történt. A monitor az ok elkülönítéséhez ad
+időrendi bizonyítékot, a korábbi OTA-megszakadások oka még nincs igazolva.
+
+A monitor tesztjei kizárólag helyi loopback UDP-t használnak: protokollvalidáció,
+forrásellenőrzés, sorrendcsere, visszajátszás, sorszámátfordulás, resetazonosítás,
+kimaradás/helyreállás, megújítás/leállítás, naplóhozzáfűzés és terminálvédett szöveg.
+
+## DC-driver diagnosztika: parancs, PWM és fizikai kimenet
+
+A motorparancs visszaigazolása a parancs elfogadását jelenti. A LEDC-regiszterek
+visszaolvasása azt ellenőrzi, milyen duty/frekvencia van az ESP PWM-perifériájában;
+ez nem feszültségmérés a driver bemenetén vagy a motor kapcsain, és nem fordulatszám-
+vagy árammérés. A firmware-ben nincs motortáp-, áram- vagy forgásérzékelő.
+
+A `MOTOR_DIAG` sorok a normál konzolon és a vezeték nélküli monitor `LOG`
+eseményeiben látszanak; a `status` az aktív vagy az utolsó impulzusról ad adatot.
+
+| Mező / szakasz | Értelmezés |
+|---|---|
+| `stage=start`, `stage=target`; `mode`, `pin`, `cmd`, `reg`, `expected`, `freq`, `expected_freq`, `pad`, `idle_pad`, `sample_ms` | Vezérlési mód (`pwm`/`level`), aktív GPIO, kért duty, visszaolvasott és várt regiszterérték/frekvencia, a két iránylábon mért pad-szint, mintavételi idő. A célérték mintája legalább 1 ms-mal annak kiadása után, a leállási határidő előtt készül; a firmware nem várakozik miatta. |
+| `stage=status` | Futás közbeni aktuális regiszter- és pad-minta. A 100%-os `cmd=255` helyes FULL ON visszaolvasása `reg=256`; nulla duty mellett a `freq=0` normális. `level` módban `reg=0` és `freq=0` a helyes érték, mert nincs LEDC a képben. |
+| `stage=stop`, `stage=last_pulse`; `dir`, `elapsed_ms`, `cmd`, `target`, `target_sampled`, `sample`, `reg`, `freq`, `pad`, `idle_pad`, `sample_ms`, `zero`, `detach` | Az utolsó futás összegzése, a futás közben eltárolt `start` vagy `target` mintával. A `target_sampled=1` a minta meglétét jelenti, nem sikeres fizikai meghajtást. A `zero`/`detach` a leállítási API-műveletek eredménye; a sor kiírása ezek után történik, a regiszterminta nem leállítás utáni mérés. |
+| `FAULT GPIO1 level`, `event`, `observed`, `at_ms`, `stop` | Mintavett LOW/HIGH szint; `INITIAL`, `ASSERTED`, `CLEARED` vagy a megszakításban észlelt, olvasáskor már HIGH `SHORT_PULSE`; megfigyelt hibaesemények száma, az utolsó ilyen esemény feldolgozási ideje és a kimenetleállítás eredménye. Az ISR-élek összeolvadhatnak: ez nem teljes fizikai élszámláló, és nincs impulzushossz-mérés. |
+
+A DRV8833 GPIO1 hibabemenet LOW szintje hibajelzés. A HIGH / `fault=clear` kizárólag
+a mintavett bemenet állapotát jelenti: nem bizonyítja a driver tápellátását,
+engedélyezését vagy a motor mozgását. A felhúzott, de a driverhez ténylegesen nem
+bekötött GPIO1 szintén HIGH lehet; a robotról leválasztott ESP tesztje nem
+driverhardver-teszt. A TB6612-ről nincs az ESP-re kötött hibavisszajelzés;
+a közös `fault=clear` nem külön TB6612-állapot.
+
+A [projekt bekötési dokumentumának](Mini_Skidi_V3.1_projekt_doksi.md) 4.0–4.2
+szakasza alapján, álló kimenetek mellett ellenőrizhető:
+
+| Driver | Bekötés / engedélyezés |
+|---|---|
+| TB6612, bal és jobb hajtás | A projektben VCC: 3,3 V; VM: a boost 5 V-os sínje; STBY, PWMA és PWMB fixen 3,3 V. Az engedélyezési feltételeket a [Toshiba adatlap](https://toshiba.semicon-storage.com/info/datasheet_en_20141001.pdf?did=10660) írja le. |
+| DRV8833, kar | A projektmodul VCC-je: 5 V; EEP/nSLEEP engedélyezve a zárt J1 jumperrel vagy a dokumentált 3,3 V-os bekötéssel. Az engedélyezést és az nFAULT jelzését a [TI adatlap](https://www.ti.com/lit/ds/symlink/drv8833.pdf) írja le. GPIO1 csak tényleges ULT/nFAULT-összekötés és közös GND mellett értelmezhető driverjelként. |
+| Közös referencia | ESP, boost és mindkét driver GND-je közös. A logikai és motortáp meglétét a driver saját csatlakozóin ellenőrizd. |
+
+A már használt, **kézzel indított** rövid motorpróba alatt a vezeték nélküli naplót
+és a fizikai mérést együtt érdemes értelmezni. Egy 200 ms-os karimpulzust a szokásos
+multiméter kijelzője nem követi; erre való a `level` statikus szintpróba (max 5000 ms).
+A tápbeesés és a 20 kHz-es jel időbeli vizsgálatához megfelelő időfelbontású műszer kell. A driver bemenetén meglévő
+jel, a driver két motorkimenete közötti jel és a tényleges forgás három külön
+ellenőrzés. H-híd kimenetét a megfelelő differenciális mérési módszerrel vizsgáld;
+a két motorkivezetés egyike sem tekinthető közös GND-nek.
+
+A 6 V-os DC-motorok **100% duty** értéke a rendelkezésre álló, jelenleg 5 V-os tápot
+használja ki; nem állít elő 6 V-ot. Ez a diagnosztika nem változtat a szervók
+impulzusskáláján és nem indít automatikus mozgást.
+
+## Motorvédelem és a próba értelmezése
+
+A fault- és időkorlát-ellenőrzés a bemenetkezelés előtt és közben fut; egy transport
+legfeljebb 32 bájtot és egy teljes parancsot dolgozhat fel körönként. A határidő
+falióra-alapú: lassabb loop esetén sem tolódik ki a rámpalépések számával. A véges
+impulzus szoftveres védelem; nem helyettesít független hardveres vészleállítást.
+
+A DRV8833 aktív LOW faultja mindhárom motort leállítja, és ugyanabban a loopban
+függő motorparancs sem indulhat el. LEDC API-hiba után minden új motorindítás resetig
+tiltott. Sikertelen PWM-leválasztásnál megmarad az újrapróbáláshoz szükséges állapot,
+nincs sikeres STOP-visszaigazolás, és a WiFi-átállás/OTA tiltva marad. A fault naplója csak a
+kimenetek leállításának megkísérlése után keletkezik; a sikertelen stop hibaként látszik.
+
+A rámpa alapból **50 ms alatt éri el a kért duty-t**, így már egy 100 ms-os karimpulzus
+második fele is a kért értéken fut.
+
+A kar időkorlátja **1000 ms alapérték / 3000 ms maximum**, a projektdokumentáció 3–4 s-os
+folyamatos emelési korlátja szerint. Az N20-06-30 az 5 V-os sínen kb. 25 f/perc, ezért a
+korábbi 200 ms-os alapérték a kimenő tengelyt 0,1 fordulatnál kevesebbel mozdította volna:
+a kar fogaslécén ez nem látható elmozdulás. Ez önálló hiányosság volt, **nem a kar
+mozdulatlanságának igazolt oka** – a mért állapot szerint a kar kimenetén egyáltalán nem
+folyik áram, amire a hosszabb impulzus nem magyarázat.
+Végálláskapcsoló és terheléses árammérés továbbra sincs, ezért 3000 ms stall alatt is
+végigfut: a mechanikai akadályt előbb ellenőrizd, és a hosszú impulzust felemelt karral,
+szabadon futó mechanikával próbáld ki először.
+
+### `level` – statikus szintpróba méréshez
+
+```text
+level <left|right|arm> <forward|reverse|up|down> [duration_ms]
+```
+
+A `level` a kiválasztott motor **aktív iránylábát sima `digitalWrite`-tal tartja HIGH-on**,
+a másikat LOW-on: nincs LEDC-csatorna, -timer és -jelirányítás a képben. Alapérték
+**3000 ms**, maximum **5000 ms** – ennyi idő alatt egy kézi multiméter már beáll a driver
+bemenetén, kimenetén és tápján. Ez mérési segédlet, nem üzemmód.
+
+Ugyanazok a védelmek érvényesek rá, mint a `motor` parancsra: aktív fault, OTA, futó
+szervó vagy futó motor blokkolja, a `stop <motor>` és a `stop all` azonnal megállítja,
+és a leállás után ugyanaz az 1000 ms pihenő jár. 100% duty mellett a LEDC amúgy is
+FULL ON (statikus HIGH), tehát a `level` elektromosan ugyanazt kéri – a különbség az,
+hogy **a PWM-perifériát teljesen kihagyja**, és mérhető ideig tart.
+
+### Pad-visszaolvasás: `pad` és `idle_pad`
+
+A `MOTOR_DIAG` sorok minden szakaszban két új mezőt írnak ki:
+
+| Mező | Jelentés |
+|---|---|
+| `pad` | Az **aktív** láb tényleges pad-szintje a `GPIO.in` regiszterből. |
+| `idle_pad` | Az **inaktív** láb pad-szintje; épen működő vezérlésnél mindig `0`. |
+| `mode` | `pwm` (LEDC) vagy `level` (statikus `digitalWrite`). |
+
+Ez más, mint a `reg`/`freq`: azok csak a LEDC-periféria *beállítását* olvassák vissza,
+a lábra jutó jelet nem. A firmware ezért az `ledcAttach` után újra engedélyezi a pad
+bemeneti bufferét (`gpio_input_enable`, csak az IO_MUX bemeneti bit – a LEDC kimeneti
+jelirányítás és az output enable érintetlen).
+
+**100% duty mellett a LEDC FULL ON, azaz statikus HIGH, ezért `pad=1` a kötelező
+érték a teljes impulzus alatt.** Ha ilyenkor `pad=0` jön, a lábat kívülről lehúzza
+valami (rövidzár GND-re, vagy a pad valójában nem hajt) – ez a hiba a korábbi,
+csak regiszteres diagnosztikával láthatatlan volt. 100% alatti duty-nál a `pad`
+egy pillanatnyi minta egy kapcsoló jelből, ott mindkét érték jogos.
+
+Az `idle_pad=1` egy futó impulzus alatt azt jelentené, hogy a H-híd mindkét bemenete
+aktív – ez a firmware szerint nem fordulhat elő, de a mérés most kimondja.
+
+### Ha a kar semmit nem csinál – hardveres ellenőrzési sorrend
+
+Mért állapot: a `MOTOR_DIAG arm` sorok `cmd=255 reg=256 freq=20000` értéke a működő
+bal és jobb hajtással azonos, az impulzusok a teljes `elapsed_ms`-t végigfutják,
+és a kar kimenetén **egyáltalán nem folyik áram**. A firmware oldala tehát nem
+különbözteti meg a kart a működő motoroktól – a szakadást a kar ágában kell keresni.
+
+Első lépés a pad bizonyítása, mérőeszköz nélkül:
+
+```text
+motor arm up 100 500
+status
+```
+
+A `pad=1 idle_pad=0` azt jelenti, hogy a GPIO4 valóban 3,3 V-ot hajt: az ESP32 és a
+firmware ki van zárva, a hiba a GPIO4/GPIO3 utáni vezetéken, a DRV8833-on vagy a
+motoron van. `pad=0` esetén a lábat kívülről lehúzza valami, vagy a pad nem hajt –
+akkor a következő tábla 2. pontja a kezdet.
+
+Utána indíts egy mérhető szintpróbát és mérj a sorrend szerint:
+
+```text
+level arm up 5000
+```
+
+| # | Mérés a `level arm up 5000` alatt | Elvárt | Ha nem stimmel |
+|---|---|---|---|
+| 1 | DRV8833 VCC – GND | ~5 V (2,7 V alatt UVLO) | A modul VCC-je nincs az 5 V-os boost sínre kötve, vagy a sín beesik. A DRV8833-nak nincs külön logikai tápja: ez az egy láb hajtja a logikát és a kimeneteket is. |
+| 2 | ESP GPIO4 – GND (`up`), illetve GPIO3 – GND (`down`) | ~3,3 V | Ha a `pad=1`, de a driver bemenetén 0 V: szakadt vagy rossz sorba dugott vezeték, hidegforrasztás, vagy a modul bemenete GND-re van zárva. |
+| 3 | DRV8833 EEP / nSLEEP – GND | ~3,3 V | Nyitott J1 forrasztási jumpernél a chip **alszik**: minden kimenet Hi-Z, nulla áram, és bekötetlen ULT mellett az ESP semmilyen hibát nem lát. Ez pontosan a most tapasztalt tünet. |
+| 4 | OUT1+OUT3 ↔ OUT2+OUT4 **differenciálisan** | ~5 V-hoz közel | Nulla feszültség párhuzamosított csatornáknál tipikusan **felcserélt keresztkötés** (OUT1+OUT4 / OUT2+OUT3): a két félhíd egymással szemben dolgozik, ez rövidzár a hídon. A projektdoksi 4.1 szakasza ezt kifejezetten tiltja. |
+| 5 | Motor a driverről leválasztva, 5 V közvetlenül a motorra | forog | Ha nem forog: a motor, a bekötése vagy a mechanika a hibás, nem a driver. |
+| 6 | Motor ohmmérővel, driverről leválasztva | néhány ohm | Szakadás: törött vezeték, letört forrasztás vagy elhalt kefe. |
+
+**Kereszt-teszt, ha a fenti mérésekből nem derül ki:** kösd rá a DRV8833
+IN1+IN3 bemenetét egy második vezetékkel a **GPIO5**-re, az IN2+IN4-et a **GPIO6**-ra
+(a TB6612 AIN1/AIN2 maradhat rajtuk – logikai bemenetek, nagy impedanciásak), majd:
+
+```text
+level left forward 5000
+```
+
+- Ha a **kar megmozdul**, a hiba a GPIO4/GPIO3 lábakon vagy azok vezetékén volt.
+- Ha a bal lánctalp megy, de a kar nem, akkor a hiba **biztosan a DRV8833 ágban** van:
+  táp, EEP, kimeneti keresztkötés vagy a motor. A GPIO4/GPIO3 és a firmware kizárva.
+
+A `fault=clear` / `FAULT GPIO1 level=HIGH` továbbra **nem bizonyíték**: a naplóban
+egyetlen fault esemény sincs (`observed=0`), de a GPIO1 a belső felhúzástól is HIGH,
+ha az ULT láb nincs bekötve. A 4. pont rövidzárja épp túláramot és `nFAULT` LOW-t
+okozna – bekötött ULT nélkül ez láthatatlan marad. A hibakeresés idejére érdemes az
+ULT lábat tényleg a GPIO1-re kötni, közös GND-vel.
+
+Első fizikai próba:
+
+1. Emeld fel a lánctalpakat; USB-programozáskor válaszd le a boost 5 V-ot az ESP32
+   5V/VIN lábáról a projekt meglévő tápellátási szabálya szerint.
+2. Először `status`; a számok nélküli hajtásparancs 100% / 500 ms, a karparancs
+   100% / 1000 ms. Kisebb teljesítményhez adj explicit duty-t és időt, például
+   `motor left forward 20 500`.
+3. Minden leállás után várj legalább 1 másodpercet. Ellenőrizd a tényleges irányt,
+   tápfeszültséget, áramot és a mechanikai akadályokat, mielőtt új impulzust adsz.
+4. Rendellenes működésnél `stop all`; sikertelen PWM-stopnál a motortáp leválasztása
+   szükséges, mert a firmware nem tudja a kimenet fizikai állapotát visszamérni.
