@@ -16,23 +16,25 @@ a szerző saját licencével érhető el. Az eredeti firmware: https://github.co
 ## Beállítás
 
 Az alapértelmezett firmware közvetlenül a telefonhoz csatlakozik BLE-n.
-A párosítás menete és a BLE-parancsok a [smoke-teszt útmutatóban](SMOKE_TEST.md#telefonos-ble)
-vannak. A külön WiFi/OTA szervizmód hitelesítő adatai nincsenek verziókezelve:
+A párosítás és a konzol használata a [telefonos útmutatóban](SMOKE_TEST.md#telefonos-ble)
+van. A `monitor on` BLE- vagy USB-parancs indítja a WiFi-t, az OTA-t, a TCP-konzolt
+és az UDP-hibamonitort. A WiFi és az OTA hitelesítő adatai helyi fájlokban vannak.
 
 ```sh
 cp include/secrets.example.hpp include/secrets.hpp   # WiFi SSID/jelszó, OTA-jelszó
 cp secrets.ini.example secrets.ini                   # OTA-feltöltés jelszava (egyezzen az előzővel)
 ```
 
-`include/secrets.hpp` nélkül a firmware placeholder értékekkel fordul (a tesztek így is futnak),
-de a robot nem csatlakozik hálózatra.
+`include/secrets.hpp` nélkül a BLE és az USB-konzol működéséhez elegendőek az alapbeállítások.
+A WiFi monitor módhoz töltsd ki a hálózati adatokat.
 
 ## Fordítás, feltöltés, tesztek
 
 ```sh
 pio run -t upload                              # BLE-firmware feltöltése USB-n
-pio run -e esp32-c3-supermini-smoke -t upload   # WiFi-firmware feltöltése USB-n
-pio run -e esp32-c3-supermini-ota -t upload     # OTA, a secrets.ini jelszavával
+pio run -e esp32-c3-supermini-ble-ota -t upload # BLE-firmware frissítése aktív OTA-val
+pio run -e esp32-c3-supermini-smoke -t upload   # automatikusan induló WiFi-s firmware USB-n
+pio run -e esp32-c3-supermini-ota -t upload     # automatikusan induló WiFi-s firmware OTA-n
 python3 test/run_smoke_tests.py                 # natív firmware-teszt (C++17, ASan/UBSan)
 python3 -m unittest test/monitor_test.py        # hibamonitor tesztjei
 ```

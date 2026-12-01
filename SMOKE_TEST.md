@@ -1,17 +1,20 @@
 # Mini Skidi V3.1 – kézi motor-smoke teszt
 
 Az alapértelmezett firmware USB-s vagy közvetlen telefonos BLE-konzolról vezérli a bal és
-jobb hajtómotort, a kart, a kanál- és a villaszervót. Külön WiFi-fordításban USB-s
-és **nyers TCP** konzol is elérhető. Bekapcsoláskor nincs automatikus
+jobb hajtómotort, a kart, a kanál- és a villaszervót. A monitor módban elérhető
+a **nyers TCP** konzol, az UDP-hibamonitor és az OTA. Bekapcsoláskor nincs automatikus
 mozgás vagy szervó-PWM; a GPIO20/21 jelvezeték LOW. A LED és GPIO0 nem inicializálódik.
 
 ## Fordítás és ellenőrzés
 
 A `platformio.ini` az eredeti pioarduino **55.03.38-1** kiadás URL-jét rögzíti,
 Arduino-ESP32 **3.3.8** maggal; nem függ egy kézzel átírt helyi platformverziótól.
+A BLE-fordítás az eredeti OTA-partíciót használja. A kisebb firmware-képhez
+kikapcsolja az Arduino core saját naplóit és a C++ kivételkezelést a fordított
+forrásokban. A firmware konzol- és UDP-diagnosztikája elérhető.
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -e esp32-c3-supermini-ble-ota -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
 python3 test/run_smoke_tests.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p monitor_test.py
 ```
@@ -22,7 +25,8 @@ Ellenőrzi a sorvégeket, hibás bemenetet, szervóimpulzusokat és kölcsönös
 rámpát, timeoutot, ismételt parancsokat,
 időszámláló-túlcsordulást, faultot, LEDC-hibákat, a `level` statikus szintpróbát,
 a pad-visszaolvasást, a WiFi/OTA/TCP kezelési sorrendet, valamint a BLE-s impulzuskorlátot,
-a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását.
+a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását. A BLE-s
+firmware buildjében a monitor mód indítása, leállítása és az OTA-val való kölcsönös kizárás is fut.
 Az ideiglenes fordítási fájlokat automatikusan eltávolítja. A build és a hostteszt
 nem igazolja a bekötést, a fizikai PWM-jelet, a nyomatékot vagy a hardver mozgását;
 a hoszton a pad-szint is szimulált érték.
@@ -114,8 +118,8 @@ A fault, TCP/WiFi-szakadás, OTA és LEDC-hibaretesz a szervókra is érvényes.
 ## Telefonos BLE
 
 Az `esp32-c3-supermini-ble` az alapértelmezett PlatformIO-környezet. A telefon a
-`Mini Skidi V3.1` BLE-eszközhöz csatlakozik. Ebben a módban a firmware a BLE és az
-USB konzolt indítja el. A WiFi, OTA és UDP-hibamonitor a WiFi szervizmódokban érhető el.
+`Mini Skidi V3.1` BLE-eszközhöz csatlakozik. Induláskor a BLE és az USB-konzol
+elérhető, a WiFi rádió ki van kapcsolva.
 
 1. Az első párosításhoz emeld fel a lánctalpakat, válaszd le a boost 5 V kimenetét
    az ESP32 5V/VIN lábáról, és az ESP32-t USB-ről tápláld. A soros konzolba írd be
@@ -143,7 +147,7 @@ A 200 ms-nál régebben beérkezett várakozó parancs kiesik.
 
 A BLE-s motor- és szervóimpulzus legfeljebb **500 ms**. Az 500 ms-nál hosszabb
 explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik.
-A `level` statikus mérőpróba BLE módban csak USB-ről érhető el. A
+A `level` statikus mérőpróba USB-ről vagy az aktív monitor mód TCP-konzoljáról érhető el. A
 mozgás egyenként indított, véges impulzusokból áll. A meglévő 1 s pihenőidő továbbra is
 érvényes.
 
@@ -168,14 +172,42 @@ firmware leállítja a BLE-vel indított mozgást, törli a várakozó parancsot
   felügyeleti időn túl. Visszatéréskor csatlakozz újra, kérj `status`-t, és figyeld,
   hogy a robot csak új motorparancs után indul-e.
 - A teljes fogyasztást a boost 5 V kimenetén mérd azonos akkuállapotnál. Hasonlítsd
-  össze a BLE és a WiFi szervizmód átlag- és csúcsáramát kapcsolódva, álló motorokkal,
+  össze a kikapcsolt és bekapcsolt monitor mód átlag- és csúcsáramát álló motorokkal,
   majd azonos motorimpulzusokkal. A build és a hostteszt a rádiós stabilitást és az
   áramfelvételt nem méri.
 
+## Monitor mód
+
+A BLE-konzolon vagy az USB-soros konzolon küldd a `monitor on` parancsot.
+A robot a beállított WiFi-hálózatra kapcsolódik, és elindítja a jelszavas OTA-t,
+a nyers TCP-konzolt (23-as port) és az UDP-hibamonitort (3233-as port). A BLE
+és az USB-konzol továbbra is használható. A `status` mutatja a kapcsolódás
+állapotát és az IP-címet. A számítógépről a TCP-konzolhoz használható az
+`nc mini-skidi-v31.local 23`, a külön naplózáshoz pedig a [hibamonitor](#vezeték-nélküli-hibamonitor).
+
+A `monitor off` parancs lezárja a hálózati szolgáltatásokat, és kikapcsolja
+a WiFi-t. Az átváltás megvárja a motorok és a szervójelek leállását; addig új
+mozgás nem indítható. OTA alatt nem lehet módot váltani. Az észlelt WiFi- vagy
+TCP-szakadás a monitor módban is leállítja a mozgást. A mód a BLE-kapcsolat
+bontása után is aktív marad. Minden újraindítás után kikapcsolt állapotból indul.
+
+Az aktív monitor mód és egy már futó, hálózaton elérhető WiFi-s firmware is
+fogadhatja a BLE-firmware-t az eredeti OTA-partícióra. A számítógép legyen
+ugyanazon a hálózaton, és állítsd be a futó firmware-hez tartozó OTA-jelszót.
+
+```sh
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble-ota -t upload
+```
+
+Ha a telefon még nincs párosítva, az újraindult BLE-firmware első párosítási
+kódját USB-n kell lekérni a `ble passkey` paranccsal. Párosított telefonról
+újra bekapcsolható a monitor mód a következő OTA-frissítéshez.
+
 ## WiFi és OTA
 
-Az alábbiak az `esp32-c3-supermini-smoke` és `esp32-c3-supermini-ota`
-környezetekre vonatkoznak.
+Ugyanezeket a szolgáltatásokat a monitor mód kapcsolja be az alapértelmezett
+BLE-firmware-ben. Az `esp32-c3-supermini-smoke` és `esp32-c3-supermini-ota`
+környezetek WiFi-s firmware-e automatikusan indítja őket.
 
 A robot akkumulátorról is kizárólag az `include/secrets.hpp`-ben megadott helyi
 hálózatra csatlakozik (minta: `include/secrets.example.hpp`; a fájl nincs verziókezelve). Nincs saját hozzáférési pont
@@ -210,14 +242,15 @@ regiszterdiagnosztikáját mutatja; motorfordulatot vagy fizikai kimeneti jelet 
 
 OTA hostname: `mini-skidi-v31.local`. A jelszót a firmware az `include/secrets.hpp`
 `MINI_SKIDI_OTA_PASSWORD` értékéből, a feltöltés a `secrets.ini`-ből veszi (minta:
-`secrets.ini.example`); a kettőnek egyeznie kell. Az első feltöltés USB-n
-szükséges. A firmware az OTA kezelését már a hitelesítés és flash-előkészítés előtt
+`secrets.ini.example`), a kettőnek egyeznie kell. A fenti parancs az automatikusan
+induló WiFi-s firmware-t telepíti. Az OTA-t még nem futtató vezérlőre USB-n lehet
+feltölteni a firmware-t. A firmware az OTA kezelését már a hitelesítés és flash-előkészítés előtt
 elhalasztja, amíg minden motor PWM-kimenetét sikeresen leválasztotta. OTA közben
 motorparancs tiltott; OTA-hiba után sincs automatikus mozgás.
 
 ## Vezeték nélküli hibamonitor
 
-A diagnosztikai firmware feltöltése után a `monitor.py` külön UDP-csatornán figyeli
+A monitor mód bekapcsolása után a `monitor.py` külön UDP-csatornán figyeli
 az ESP-t. Nem foglalja el a TCP-konzolt, nem indít motort vagy szervót, és nem tölt
 fel firmware-t. Python 3 standard library szükséges, külön csomag nem kell.
 
@@ -282,10 +315,10 @@ legfeljebb nyolc indulás adatait tartja. Ezen belül egy régi indulás késői
 nem jelenti újabb resetként. A 32 bites sorszámátfordulást kezeli; legalább 2³¹
 kihagyott esemény után új monitorindítás szükséges az egyértelmű sorrendhez.
 
-OTA vizsgálathoz hagyd futni a monitort, és másik terminálból indítsd a feltöltést:
+OTA vizsgálathoz hagyd futni a monitort, és másik terminálból indítsd a feltöltést.
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ota -t upload
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble-ota -t upload
 ```
 
 Őrizd meg a feltöltő normál kimenetét is a monitor naplója mellett. A feltöltő
@@ -294,7 +327,7 @@ Az OTA kezdet/progressz/hiba/vég eseményei a feltöltési callbackekből is k�
 amikor a fő loop az OTA műveletben van; a hitelesítés és a core `onStart` előtti
 műveletei nem rendelkeznek ugyanilyen firmware-callback láthatósággal.
 
-**A WiFi-kimaradás alatt az ESP nem tud vezeték nélkül jelenteni.** A legutóbbi
+**A WiFi-kimaradás alatt szünetel az UDP-hibamonitor.** A legutóbbi
 64 RAM-eseményt új megfigyelési munkamenetkor visszajátssza, amíg azokat újabbak nem
 írják felül. A BOOT esemény külön pillanatképe ezen kívül megmarad az adott induláson
 belül, és friss WATCH esetén akkor is elküldi, ha már kiesett a gyűrűpufferből.

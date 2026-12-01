@@ -2,6 +2,24 @@
 #include "../src/main.cpp"
 #include <iostream>
 
+#ifdef MINI_SKIDI_BLE_CONSOLE
+namespace ble_console {
+
+Inbox testInbox;
+bool testEnabled;
+
+bool begin() { testEnabled = true; testInbox.beginSession(); return true; }
+uint32_t passkey() { return 123456; }
+Status status() { return {testEnabled, testEnabled, testEnabled, 24, 600}; }
+Stop takeStop() { return testInbox.takeStop(); }
+bool takeCommand(Command& command) { return testInbox.take(command, millis(), testEnabled); }
+bool commandAllowed(uint32_t session) { return testEnabled && testInbox.canRun(session); }
+void append(const char*, size_t) {}
+void pump() {}
+
+}  // namespace ble_console
+#endif
+
 void reset() {
   Diagnostics.stopTransport();
   Diagnostics = diagnostic::Log();
@@ -24,6 +42,13 @@ void reset() {
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
   telnetConnected = wifiDisconnectSeen = bleMotionActive = false;
+  wifiEventsRegistered = false;
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  monitorRequested = monitorActive = false;
+  monitorStopAttemptedAtMs = 0;
+  ble_console::testInbox = {};
+  ble_console::testEnabled = false;
+#endif
   reportedWifiReason = lastWifiDisconnectReason = 0;
   telnetServer.begins = telnetServer.ends = 0;
   serialInput = telnetInput = {};
@@ -347,7 +372,70 @@ void levelProbeTests() {
   }
 }
 
+#ifdef MINI_SKIDI_BLE_CONSOLE
+void bleCommand(const char* text) {
+  ble_console::Command command{};
+  std::snprintf(command.text, sizeof(command.text), "%s", text);
+  assert(ble_console::testInbox.enqueue(command, millis()));
+  loop();
+}
+
+void monitorModeTests() {
+  reset(); setup(); loop();
+  assert(ble_console::status().enabled && !monitorActive && !monitorRequested);
+  assert(WiFi.begins == 0 && WiFi.getMode() == WIFI_OFF && ArduinoOTA.handles == 0 && udpSocketCalls == 0);
+  command("monitor on", ConsoleSource::Tcp); loop(); assert(!monitorRequested && WiFi.begins == 0);
+
+  bleCommand("motor left forward");
+  assert(leftMotor.isActive());
+  bleCommand("monitor on");
+  assert(monitorRequested && !monitorActive && WiFi.begins == 0);
+  command("motor right forward");
+  assert(!rightMotor.isActive());
+  clockMs += 500; loop(); stopped();
+  assert(monitorActive && WiFi.begins == 1 && WiFi.eventRegistrations == 1 && ArduinoOTA.begins == 0);
+  clockMs += smoke::WIFI_RETRY_INTERVAL_MS; loop();
+  assert(WiFi.begins == 2 && ArduinoOTA.begins == 0 && WiFi.eventRegistrations == 1);
+  WiFi.state = WL_CONNECTED; loop();
+  assert(wirelessReady && telnetServer.begins == 1 && ArduinoOTA.begins == 1 && udpSocketCalls == 1);
+  udpControl("SKIDI_DIAG WATCH\n"); loop(); drainDiagnostics();
+  assert(diagnosticContains("WIFI_CONNECTED"));
+
+  const unsigned otaHandles = ArduinoOTA.handles;
+  bleCommand("motor right forward");
+  assert(rightMotor.isActive() && ArduinoOTA.handles == otaHandles);
+  bleCommand("monitor off");
+  assert(!monitorRequested && monitorActive && ArduinoOTA.handles == otaHandles);
+  WiFi.failModeOff = true;
+  clockMs += 500; loop(); stopped();
+  assert(WiFi.offAttempts == 1 && monitorActive && !wirelessReady);
+  assert(ArduinoOTA.ends == 1 && telnetServer.ends == 1 && udpCloseCalls == 1);
+  loop(); assert(WiFi.offAttempts == 1);
+  WiFi.failModeOff = false;
+  clockMs += MonitorStopRetryMs; loop();
+  assert(!monitorActive && WiFi.getMode() == WIFI_OFF && WiFi.offAttempts == 2);
+
+  bleCommand("monitor on");
+  WiFi.state = WL_CONNECTED; loop();
+  assert(wirelessReady && WiFi.begins == 3 && ArduinoOTA.begins == 2 && WiFi.eventRegistrations == 1);
+  ArduinoOTA.start();
+  bleCommand("monitor off"); assert(monitorRequested && monitorActive && otaInProgress);
+  bleCommand("motor left forward"); stopped();
+  ArduinoOTA.error(OTA_RECEIVE_ERROR);
+  // An intentional switch off clears the parser/client even for a live TCP connection.
+  telnetConnected = telnetClient.online = true;
+  telnetInput.length = 5;
+  bleCommand("monitor off");
+  assert(!monitorActive && !telnetConnected && !telnetClient.online && telnetInput.length == 0);
+  assert(ArduinoOTA.ends == 2 && telnetServer.ends == 2 && udpCloseCalls == 2);
+}
+#endif
+
 int main() {
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  monitorModeTests();
+  std::cout << "PASS: BLE monitor mode, WiFi/UDP/TCP lifecycle, radio-off retry and OTA interlock\n";
+#else
   diagnosticTests();
   motorDriverTests();
   levelProbeTests();
@@ -679,4 +767,5 @@ int main() {
   assert(inbox.enqueue(movement, 307));
   assert(inbox.take(received, 308, true) && inbox.canRun(received.session));
   std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP and BLE inbox/pulse limits\n";
+#endif
 }

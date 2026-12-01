@@ -10,6 +10,7 @@
 #include <mutex>
 #include <cstring>
 #include <cerrno>
+#include <cstdio>
 using String = std::string;
 constexpr int OUTPUT = 1, INPUT_PULLUP = 2, LOW = 0, HIGH = 1, FALLING = 2;
 #define IRAM_ATTR
@@ -89,6 +90,12 @@ struct Stream {
   virtual int read() { return available() ? static_cast<unsigned char>(input[position++]) : -1; }
   void print(const char* text) { electricalEvents.push_back("log"); output += text; }
   void println(const char* text = "") { print(text); output += '\n'; }
+  template <typename... Args>
+  void printf(const char* format, Args... args) {
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer), format, args...);
+    print(buffer);
+  }
   void begin(uint32_t) {}
   void setTxTimeoutMs(uint32_t) {}
   int availableForWrite() { return serialSpace; }
@@ -115,7 +122,7 @@ struct NetworkServer {
   bool hasClient() { return false; }
   NetworkClient accept() { return {}; }
 };
-constexpr int WIFI_STA = 1, WL_CONNECTED = 3;
+constexpr int WIFI_OFF = 0, WIFI_STA = 1, WL_CONNECTED = 3;
 constexpr int ARDUINO_EVENT_WIFI_STA_DISCONNECTED = 4;
 constexpr int ARDUINO_EVENT_WIFI_STA_START = 5, ARDUINO_EVENT_WIFI_STA_CONNECTED = 6;
 constexpr int ARDUINO_EVENT_WIFI_STA_GOT_IP = 7, ARDUINO_EVENT_WIFI_STA_STOP = 8;
@@ -126,20 +133,30 @@ struct WiFiEventInfo_t { struct { uint8_t reason; } wifi_sta_disconnected; };
 struct IPAddress { String toString() const { return "192.0.2.1"; } };
 struct FakeWiFi {
   int state = 0, modeValue = 0;
-  unsigned begins = 0, powerSets = 0;
+  unsigned begins = 0, powerSets = 0, offAttempts = 0, eventRegistrations = 0;
   wifi_power_t txPower = 78;
-  bool failPowerSet = false, mismatchPowerReadback = false;
+  bool failPowerSet = false, mismatchPowerReadback = false, failModeOff = false;
   bool hostnameSet = false, autoReconnect = true, persist = true;
   std::string configuredSSID, configuredPassword;
   void (*event)(WiFiEvent_t, WiFiEventInfo_t) = nullptr;
   struct Station {
     const char* disconnectReasonName(wifi_err_reason_t reason) { return reason == 36 ? "STA_LEAVING" : "UNKNOWN"; }
   } STA;
-  bool mode(int mode) { assert(mode == WIFI_STA && hostnameSet); modeValue = mode; return true; }
+  bool mode(int mode) {
+    if (mode == WIFI_OFF) {
+      ++offAttempts;
+      if (failModeOff) return false;
+      state = 0;
+    } else {
+      assert(mode == WIFI_STA && hostnameSet);
+    }
+    modeValue = mode;
+    return true;
+  }
   bool setHostname(const char*) { hostnameSet = true; return true; }
   void persistent(bool value) { persist = value; }
   void setAutoReconnect(bool value) { autoReconnect = value; }
-  void onEvent(void (*fn)(WiFiEvent_t, WiFiEventInfo_t), int = 0) { event = fn; }
+  void onEvent(void (*fn)(WiFiEvent_t, WiFiEventInfo_t), int = 0) { event = fn; ++eventRegistrations; }
   int begin(const char* ssid, const char* password) {
     ++begins; configuredSSID = ssid; configuredPassword = password; return state;
   }

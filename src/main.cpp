@@ -21,10 +21,8 @@ namespace {
 
 diagnostic::Log Diagnostics;
 
-#ifndef MINI_SKIDI_BLE_CONSOLE
 NetworkServer telnetServer(smoke::TELNET_PORT);
 NetworkClient telnetClient;
-#endif
 
 // Bounded diagnostic queue. Flush only short nonblocking transport writes;
 // a stalled reader may lose logs, but cannot hold up the motor deadlines.
@@ -59,7 +57,6 @@ class MirroredConsole {
       Diagnostics.consoleTransportDrop(false, serialPending);
       serialOffset_ = length_;  // Drop diagnostics for a stalled/absent USB reader.
     }
-#ifndef MINI_SKIDI_BLE_CONSOLE
     if (telnetClient && telnetClient.connected()) {
       const size_t pending = length_ - tcpOffset_;
       count = pending > 128 ? 128 : pending;
@@ -72,9 +69,6 @@ class MirroredConsole {
     } else {
       tcpOffset_ = length_;
     }
-#else
-    tcpOffset_ = length_;
-#endif
     if (serialOffset_ == length_ && tcpOffset_ == length_) {
       length_ = serialOffset_ = tcpOffset_ = 0;
       if (dropped_) {
@@ -508,12 +502,17 @@ bool faultObservedThisLoop = false;
 bool faultLevelKnown = false, lastFaultLow = false;
 uint32_t observedFaultEvents = 0, lastFaultEventAtMs = 0;
 bool otaInProgress = false;
-#ifndef MINI_SKIDI_BLE_CONSOLE
 bool wirelessReady = false;
 bool telnetConnected = false;
 uint32_t lastOtaProgressAtMs = 0;
 volatile uint8_t lastWifiDisconnectReason = 0;
 volatile bool wifiDisconnectSeen = false;
+bool wifiEventsRegistered = false;
+#ifdef MINI_SKIDI_BLE_CONSOLE
+bool monitorRequested = false;
+bool monitorActive = false;
+constexpr uint32_t MonitorStopRetryMs = 1000;
+uint32_t monitorStopAttemptedAtMs = 0;
 #endif
 
 constexpr size_t SERIAL_LINE_CAPACITY = 96;
@@ -525,9 +524,7 @@ struct LineInput {
 };
 
 LineInput serialInput;
-#ifndef MINI_SKIDI_BLE_CONSOLE
 LineInput telnetInput;
-#endif
 
 enum class ConsoleSource { Usb, Tcp, Ble };
 bool bleMotionActive = false;
@@ -598,7 +595,9 @@ void printHelp() {
                  smoke::LEVEL_MAX_DURATION_MS);
   Console.println("  stop left | stop right | stop arm | stop all");
 #ifdef MINI_SKIDI_BLE_CONSOLE
-  Console.println("  status | help | diag; BLE pulses max 500 ms; level via USB");
+  Console.println("  monitor on | monitor off (BLE or USB)");
+  Console.println("  BLE pulses max 500 ms; level via USB or TCP");
+  Console.println("  status | help | diag (UDP diagnostics when monitoring)");
 #else
   Console.println("  status | help | diag (UDP diagnostics on port 3233)");
 #endif
@@ -622,19 +621,25 @@ void printStatus() {
                  ble.authenticated ? "authenticated" : (ble.connected ? "pairing" : (ble.enabled ? "idle" : "unavailable")),
                  static_cast<unsigned long>(ble.intervalUnits) * 1250,
                  static_cast<unsigned>(ble.supervisionUnits) * 10);
-#else
-  const String networkName = WiFi.SSID();
-  const String networkIp = WiFi.localIP().toString();
-  Console.printf(
-      "STATUS fault=%s, WiFi_mode=%u, wireless=%s, SSID=%s, IP=%s, "
-      "link=%s, OTA=%s\n",
-                 digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "ACTIVE" : "clear",
-                 static_cast<unsigned int>(WiFi.getMode()),
-                 wirelessReady ? "ready" : "pending/unavailable", networkName.c_str(),
-                 networkIp.c_str(),
-                 WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
-                 otaInProgress ? "active" : (wirelessReady ? "ready" : "offline"));
+  if (!monitorRequested && !monitorActive) {
+    Console.println("  monitor=off, WiFi=off, OTA=offline");
+  } else
 #endif
+  {
+    const String networkName = WiFi.SSID();
+    const String networkIp = WiFi.localIP().toString();
+    Console.printf(
+        "STATUS fault=%s, WiFi_mode=%u, wireless=%s, SSID=%s, IP=%s, link=%s, OTA=%s\n",
+        digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "ACTIVE" : "clear",
+        static_cast<unsigned int>(WiFi.getMode()),
+        wirelessReady ? "ready" : "pending/unavailable", networkName.c_str(),
+        networkIp.c_str(),
+        WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
+        otaInProgress ? "active" : (wirelessReady ? "ready" : "offline"));
+#ifdef MINI_SKIDI_BLE_CONSOLE
+    Console.printf("  monitor=%s\n", monitorRequested ? (wirelessReady ? "ready" : "connecting") : "stopping");
+#endif
+  }
   Console.printf("  DRV8833 GPIO%u level=%s observed_faults=%lu last_fault_ms=%lu irq_pending=%u; connection unverified, HIGH may be pull-up\n",
                  smoke::PIN_ARM_FAULT, digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "LOW" : "HIGH",
                  static_cast<unsigned long>(observedFaultEvents), static_cast<unsigned long>(lastFaultEventAtMs), faultPending());
@@ -714,13 +719,17 @@ void handleStop(char* const* tokens, const size_t tokenCount) {
 }
 
 bool actuatorStartAllowed() {
-#ifndef MINI_SKIDI_BLE_CONSOLE
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  if (monitorRequested != monitorActive) {
+    rejectCommand("monitor mode transition pending");
+    return false;
+  }
+#endif
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
     stopAll("WiFi disconnected");
     rejectCommand("WiFi link changed; wait for console recovery");
     return false;
   }
-#endif
   if (ledcFailureLatched) {
     stopAll("latched LEDC failure");
     rejectCommand("LEDC failure latched; reset required");
@@ -882,6 +891,21 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
     return;
   }
 #ifdef MINI_SKIDI_BLE_CONSOLE
+  if (std::strcmp(tokens[0], "monitor") == 0) {
+    if (source == ConsoleSource::Tcp) {
+      rejectCommand("monitor mode requires authenticated BLE or USB");
+    } else if (tokenCount != 2 || (std::strcmp(tokens[1], "on") != 0 && std::strcmp(tokens[1], "off") != 0)) {
+      rejectCommand("use: monitor on|off");
+    } else if (otaInProgress) {
+      rejectCommand("monitor mode cannot change during OTA");
+    } else {
+      const bool enable = std::strcmp(tokens[1], "on") == 0;
+      if (monitorRequested && !enable) monitorStopAttemptedAtMs = millis() - MonitorStopRetryMs;
+      monitorRequested = enable;
+      Console.printf("Monitor requested: %s\n", monitorRequested ? "on" : "off");
+    }
+    return;
+  }
   if (source == ConsoleSource::Usb && tokenCount == 2 &&
       std::strcmp(tokens[0], "ble") == 0 && std::strcmp(tokens[1], "passkey") == 0) {
     // Pairing information is local and never enters mirrored output or history.
@@ -978,7 +1002,6 @@ void serviceBle() {
 }
 #endif
 
-#ifndef MINI_SKIDI_BLE_CONSOLE
 void serviceTelnet() {
   if (!wirelessReady) {
     return;
@@ -1034,19 +1057,22 @@ bool applyWifiTxPower() {
 void beginWireless() {
   WiFi.persistent(false);
   const bool hostnameOk = WiFi.setHostname(smoke::OTA_HOSTNAME);
+  if (!wifiEventsRegistered) {
+    WiFi.onEvent(
+        [](WiFiEvent_t event, WiFiEventInfo_t info) {
+          if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+            lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+            wifiDisconnectSeen = true;
+            Diagnostics.wifiEvent(event, info.wifi_sta_disconnected.reason);
+          } else if (event == ARDUINO_EVENT_WIFI_STA_START || event == ARDUINO_EVENT_WIFI_STA_CONNECTED ||
+                     event == ARDUINO_EVENT_WIFI_STA_GOT_IP || event == ARDUINO_EVENT_WIFI_STA_STOP) {
+            Diagnostics.wifiEvent(event, 0);
+          }
+        });
+    wifiEventsRegistered = true;
+  }
   const bool modeOk = WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);  // One paced retry path, including reason 36.
-  WiFi.onEvent(
-      [](WiFiEvent_t event, WiFiEventInfo_t info) {
-        if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-          lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
-          wifiDisconnectSeen = true;
-          Diagnostics.wifiEvent(event, info.wifi_sta_disconnected.reason);
-        } else if (event == ARDUINO_EVENT_WIFI_STA_START || event == ARDUINO_EVENT_WIFI_STA_CONNECTED ||
-                   event == ARDUINO_EVENT_WIFI_STA_GOT_IP || event == ARDUINO_EVENT_WIFI_STA_STOP) {
-          Diagnostics.wifiEvent(event, 0);
-        }
-      });
   const auto status = WiFi.begin(smoke::WIFI_STA_SSID, smoke::WIFI_STA_PASSWORD);
   const bool powerOk = applyWifiTxPower();  // Core requires the station to be started.
   wifiStartedAtMs = millis();
@@ -1098,6 +1124,40 @@ void startWirelessServices() {
   Diagnostics.wifiSnapshot("WIFI_CONNECTED");
 }
 
+void stopWirelessServices() {
+  telnetClient.stop();
+  telnetConnected = false;
+  telnetInput = {};
+  telnetServer.end();
+  ArduinoOTA.end();
+  Diagnostics.stopTransport();
+  wirelessReady = false;
+}
+
+#ifdef MINI_SKIDI_BLE_CONSOLE
+void serviceMonitorMode() {
+  if (monitorRequested == monitorActive || otaInProgress || !allOutputsReleased()) return;
+  if (monitorRequested) {
+    wifiDisconnectSeen = false;
+    lastWifiDisconnectReason = reportedWifiReason = 0;
+    monitorActive = true;
+    beginWireless();
+    return;
+  }
+  const uint32_t nowMs = millis();
+  if (nowMs - monitorStopAttemptedAtMs < MonitorStopRetryMs) return;
+  monitorStopAttemptedAtMs = nowMs;
+  if (wirelessReady) stopWirelessServices();
+  if (!WiFi.mode(WIFI_OFF)) {
+    Console.println("Monitor stopping: WiFi shutdown failed; retrying");
+    return;
+  }
+  monitorActive = false;
+  wifiDisconnectSeen = false;
+  Console.println("Monitor off: WiFi stopped");
+}
+#endif
+
 void serviceWireless() {
   if (!allOutputsReleased()) return;
   const uint8_t reason = lastWifiDisconnectReason;
@@ -1109,13 +1169,7 @@ void serviceWireless() {
   }
   const uint32_t nowMs = millis();
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
-    telnetClient.stop();
-    telnetConnected = false;
-    telnetInput = {};
-    telnetServer.end();
-    ArduinoOTA.end();
-    Diagnostics.stopTransport();
-    wirelessReady = false;
+    stopWirelessServices();
     wifiStartedAtMs = nowMs;
   }
   wifiDisconnectSeen = false;
@@ -1132,7 +1186,15 @@ void serviceWireless() {
   }
 }
 
-#endif  // Mini Skidi Wi-Fi console
+void serviceNetwork() {
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  serviceMonitorMode();
+  if (!monitorActive || !monitorRequested) return;
+#endif
+  // OTA authenticates and writes flash before onStart; never service it powered.
+  serviceWireless();
+  if (wirelessReady) { Diagnostics.startTransport(); ArduinoOTA.handle(); }
+}
 
 void serviceSafety() {
 #ifdef MINI_SKIDI_BLE_CONSOLE
@@ -1143,12 +1205,11 @@ void serviceSafety() {
   } else if (bleStop == ble_console::Stop::LinkLost && bleMotionActive) {
     stopAll("BLE disconnected");
   }
-#else
+#endif
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
     stopAll("WiFi disconnected");
     telnetInput = {};
   }
-#endif
   const bool faultIrq = faultPending(true);
   const bool faultLow = digitalRead(smoke::PIN_ARM_FAULT) == LOW;
   const bool newFault = faultIrq || (faultLow && (!faultLevelKnown || !lastFaultLow));
@@ -1230,22 +1291,16 @@ void loop() {
   serviceSafety();
 #ifdef MINI_SKIDI_BLE_CONSOLE
   serviceBle();
-#else
-  if (wirelessReady) serviceTelnet();
 #endif
+  if (wirelessReady) serviceTelnet();
   serviceSafety();
   if (allOutputsReleased()) {
 #ifdef MINI_SKIDI_BLE_CONSOLE
     ble_console::pump();
-#else
-    // OTA authenticates and writes flash before onStart; never service it powered.
-    serviceWireless();
-    if (wirelessReady) { Diagnostics.startTransport(); ArduinoOTA.handle(); }
 #endif
+    serviceNetwork();
   }
   Console.flush();
-#ifndef MINI_SKIDI_BLE_CONSOLE
   Diagnostics.pump();
-#endif
   if (allOutputsReleased()) delay(1);  // Yield between idle polls on battery.
 }
