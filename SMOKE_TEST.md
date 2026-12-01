@@ -1,7 +1,8 @@
 # Mini Skidi V3.1 – kézi motor-smoke teszt
 
-A firmware USB-s soros vagy WiFi-s **nyers TCP** konzolról külön vezérli a bal,
-jobb és karmot, valamint a kanál- és villaszervót. Bekapcsoláskor nincs automatikus
+Az alapértelmezett firmware USB-s vagy közvetlen telefonos BLE-konzolról vezérli a bal és
+jobb hajtómotort, a kart, a kanál- és a villaszervót. Külön WiFi-fordításban USB-s
+és **nyers TCP** konzol is elérhető. Bekapcsoláskor nincs automatikus
 mozgás vagy szervó-PWM; a GPIO20/21 jelvezeték LOW. A LED és GPIO0 nem inicializálódik.
 
 ## Fordítás és ellenőrzés
@@ -10,7 +11,7 @@ A `platformio.ini` az eredeti pioarduino **55.03.38-1** kiadás URL-jét rögzí
 Arduino-ESP32 **3.3.8** maggal; nem függ egy kézzel átírt helyi platformverziótól.
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
 python3 test/run_smoke_tests.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p monitor_test.py
 ```
@@ -20,7 +21,8 @@ helyettesített platform-I/O-val, AddressSanitizer/UndefinedBehaviorSanitizer me
 Ellenőrzi a sorvégeket, hibás bemenetet, szervóimpulzusokat és kölcsönös kizárást,
 rámpát, timeoutot, ismételt parancsokat,
 időszámláló-túlcsordulást, faultot, LEDC-hibákat, a `level` statikus szintpróbát,
-a pad-visszaolvasást és a WiFi/OTA/TCP kezelési sorrendet.
+a pad-visszaolvasást, a WiFi/OTA/TCP kezelési sorrendet, valamint a BLE-s impulzuskorlátot,
+a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását.
 Az ideiglenes fordítási fájlokat automatikusan eltávolítja. A build és a hostteszt
 nem igazolja a bekötést, a fizikai PWM-jelet, a nyomatékot vagy a hardver mozgását;
 a hoszton a pad-szint is szimulált érték.
@@ -28,17 +30,17 @@ a hoszton a pad-szint is szimulált érték.
 USB-s feltöltés és konzol (a portot előbb a `pio device list` paranccsal ellenőrizd):
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-smoke -t upload --upload-port /dev/cu.usbmodem101
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -t upload --upload-port /dev/cu.usbmodem101
 ~/.platformio/penv/bin/pio device monitor -p /dev/cu.usbmodem101 -b 115200 --echo
 ```
 
 ## Konzolparancsok
 
-Enter küldi a parancsot: **CR, LF és CRLF** egyaránt elfogadott. A kis- és nagybetű
-nem számít; Backspace és Delete törli az utolsó karaktert. A sor legfeljebb 95
-karakteres. Bináris/NUL/Telnet-vezérlőbájt vagy túl hosszú sor globális STOP-ot okoz,
-és a teljes sort eldobja a következő sorvégig. A TCP-klienshez `nc` használható;
-a firmware Telnet-protokoll-egyeztetést nem valósít meg.
+USB-n és TCP-n az Enter küldi a parancsot. A **CR, LF és CRLF** egyaránt elfogadott.
+A kis- és nagybetű egyenértékű, a Backspace és a Delete törli az utolsó karaktert.
+A sor legfeljebb 95 karakteres. Bináris/NUL/Telnet-vezérlőbájt vagy túl hosszú sor
+globális STOP-ot okoz, és a firmware eldobja a teljes sort a következő sorvégig.
+A nyers TCP-konzolhoz az `nc` használható.
 
 ```text
 motor left forward
@@ -109,7 +111,71 @@ nem bizonyít ugyanekkora fizikai elfordulást: a konkrét szervó és mechanika
 végállásai továbbra is mérés alapján kalibrálandók.
 A fault, TCP/WiFi-szakadás, OTA és LEDC-hibaretesz a szervókra is érvényes.
 
+## Telefonos BLE
+
+Az `esp32-c3-supermini-ble` az alapértelmezett PlatformIO-környezet. A telefon a
+`Mini Skidi V3.1` BLE-eszközhöz csatlakozik. Ebben a módban a firmware a BLE és az
+USB konzolt indítja el. A WiFi, OTA és UDP-hibamonitor a WiFi szervizmódokban érhető el.
+
+1. Az első párosításhoz emeld fel a lánctalpakat, válaszd le a boost 5 V kimenetét
+   az ESP32 5V/VIN lábáról, és az ESP32-t USB-ről tápláld. A soros konzolba írd be
+   a `ble passkey` parancsot. A hatjegyű kódot a firmware induláskor generálja, és az csak az USB konzolon jelenik meg.
+2. Androidon vagy iPhone-on BLE GATT klienssel (például nRF Connect for Mobile)
+   keresd meg a robotot, csatlakozz, majd add meg a kódot a telefon párosítási kérésére.
+   A hitelesített kapcsolat adatai elmentődnek, így ugyanaz a telefon újracsatlakozáskor
+   ismét használhatja őket.
+3. Iratkozz fel a TX értesítésekre, majd az RX-be írj szöveget a kliens
+   **Write Request / Write with response** módjával. Egy írás egy teljes parancs.
+   A záró CR/LF elhagyható. A 20 bájtnál hosszabb parancsokhoz 23 bájtnál nagyobb
+   ATT MTU szükséges, például 64. Első parancsnak küldd a `status` szót.
+
+| GATT mező | UUID |
+|---|---|
+| Nordic UART Service | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` |
+| RX, írás | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` |
+| TX, értesítés | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` |
+
+Egyszerre egy BLE-kliens használhatja a konzolt. A telefon a GATT-írásra
+átvételi visszajelzést kap. A parancs végrehajtásának eredményét a TX szövege jelzi,
+amely a kimenetek lekapcsolása után érkezhet meg. Egy feldolgozásra váró parancs fér
+a sorba. A `stop all` törli a várakozó parancsot és elsőbbséggel állít le.
+A 200 ms-nál régebben beérkezett várakozó parancs kiesik.
+
+A BLE-s motor- és szervóimpulzus legfeljebb **500 ms**. Az 500 ms-nál hosszabb
+explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik.
+A `level` statikus mérőpróba BLE módban csak USB-ről érhető el. A
+mozgás egyenként indított, véges impulzusokból áll. A meglévő 1 s pihenőidő továbbra is
+érvényes.
+
+A robot az első hitelesítés után **30–45 ms** kapcsolati intervallumot, nulla periféria-késleltetést
+és **6 s** linkfelügyeleti időt kér. A tárgyalt értékek az USB-s vagy BLE-s `status`
+válasz `interval_us` és `supervision_ms` mezőiben láthatók. Ha a telefon mást használ,
+a motor- és szervóimpulzus 500 ms-os korlátja akkor is érvényes. Kapcsolatvesztéskor a
+firmware leállítja a BLE-vel indított mozgást, törli a várakozó parancsot,
+és újra hirdeti a szolgáltatást. Újracsatlakozás után új parancs kell a mozgáshoz.
+
+### Helyszíni ellenőrzés
+
+- A párosítás után akkus üzemhez húzd ki az USB-t, majd kösd vissza a boostot.
+  Emelt lánctalppal, a telefon WiFi-jét kikapcsolva kérj `status` választ. Küldj
+  `motor left forward` parancsot, majd külön próbáld ki a `stop all` leállítást
+  a pulzus alatt.
+- A kialkudott linkfelügyeleti időn belül próbálj rövid ideig árnyékolni vagy az
+  üzemi hatótáv szélére lépni, majd térj vissza. A mozgás határideje marad 500 ms.
+  Ellenőrizd, hogy lehet-e új `status`-t kérni ugyanazon a kapcsolaton. A Bluetooth
+  kézi kikapcsolása ehhez a próbához azonnali bontást válthat ki.
+- A következő próbán hagyd a telefont a rádiós hatótávon kívül a kialkudott
+  felügyeleti időn túl. Visszatéréskor csatlakozz újra, kérj `status`-t, és figyeld,
+  hogy a robot csak új motorparancs után indul-e.
+- A teljes fogyasztást a boost 5 V kimenetén mérd azonos akkuállapotnál. Hasonlítsd
+  össze a BLE és a WiFi szervizmód átlag- és csúcsáramát kapcsolódva, álló motorokkal,
+  majd azonos motorimpulzusokkal. A build és a hostteszt a rádiós stabilitást és az
+  áramfelvételt nem méri.
+
 ## WiFi és OTA
+
+Az alábbiak az `esp32-c3-supermini-smoke` és `esp32-c3-supermini-ota`
+környezetekre vonatkoznak.
 
 A robot akkumulátorról is kizárólag az `include/secrets.hpp`-ben megadott helyi
 hálózatra csatlakozik (minta: `include/secrets.example.hpp`; a fájl nincs verziókezelve). Nincs saját hozzáférési pont

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "ble_console.hpp"
 #include "smoke_config.hpp"
 #include "diagnostics.hpp"
 
@@ -20,8 +21,10 @@ namespace {
 
 diagnostic::Log Diagnostics;
 
+#ifndef MINI_SKIDI_BLE_CONSOLE
 NetworkServer telnetServer(smoke::TELNET_PORT);
 NetworkClient telnetClient;
+#endif
 
 // Bounded diagnostic queue. Flush only short nonblocking transport writes;
 // a stalled reader may lose logs, but cannot hold up the motor deadlines.
@@ -56,6 +59,7 @@ class MirroredConsole {
       Diagnostics.consoleTransportDrop(false, serialPending);
       serialOffset_ = length_;  // Drop diagnostics for a stalled/absent USB reader.
     }
+#ifndef MINI_SKIDI_BLE_CONSOLE
     if (telnetClient && telnetClient.connected()) {
       const size_t pending = length_ - tcpOffset_;
       count = pending > 128 ? 128 : pending;
@@ -68,6 +72,9 @@ class MirroredConsole {
     } else {
       tcpOffset_ = length_;
     }
+#else
+    tcpOffset_ = length_;
+#endif
     if (serialOffset_ == length_ && tcpOffset_ == length_) {
       length_ = serialOffset_ = tcpOffset_ = 0;
       if (dropped_) {
@@ -80,6 +87,9 @@ class MirroredConsole {
  private:
   void append(const char* text) {
     const size_t incoming = std::strlen(text);
+#ifdef MINI_SKIDI_BLE_CONSOLE
+    ble_console::append(text, incoming);
+#endif
     const size_t free = sizeof(buffer_) - 1 - length_;
     const size_t count = incoming < free ? incoming : free;
     std::memcpy(buffer_ + length_, text, count);
@@ -388,7 +398,7 @@ class InteractiveServo {
   bool isActive() const { return active_; }
   bool isReleased() const { return !pwmAttached_; }
 
-  bool start(uint8_t angle, uint32_t nowMs) {
+  bool start(uint8_t angle, uint32_t nowMs, uint32_t signalDurationMs) {
     if (ledcFailureLatched || active_ || angle < minAngle_ || angle > maxAngle_ ||
         (hasStopped_ && static_cast<uint32_t>(nowMs - stoppedAtMs_) < smoke::SERVO_REST_MS)) {
       Console.printf("Command rejected: servo %s busy, cooling down, or outside limits\n", name_);
@@ -403,20 +413,22 @@ class InteractiveServo {
     }
     pwmAttached_ = active_ = true;
     startedAtMs_ = nowMs;
+    signalDurationMs_ = signalDurationMs;
     targetAngle_ = static_cast<int32_t>(angle) * 1000;
     // There is no position feedback. The first command directly sets its requested pulse.
     startAngle_ = hasPosition_ ? currentAngle_ : targetAngle_;
     currentAngle_ = startAngle_;
     if (!writePosition()) return false;
     hasPosition_ = true;
-    Console.printf("SERVO %s: target=%u deg, signal=%u ms\n", name_, angle, smoke::SERVO_SIGNAL_DURATION_MS);
+    Console.printf("SERVO %s: target=%u deg, signal=%lu ms\n", name_, angle,
+                   static_cast<unsigned long>(signalDurationMs_));
     return true;
   }
 
   bool update(uint32_t nowMs) {
     if (!active_) return true;
     const uint32_t elapsed = static_cast<uint32_t>(nowMs - startedAtMs_);
-    if (elapsed >= smoke::SERVO_SIGNAL_DURATION_MS) {
+    if (elapsed >= signalDurationMs_) {
       const bool ok = stop();
       Console.printf("SERVO %s: signal timeout%s\n", name_, ok ? "" : " FAILED; reset required");
       return ok;
@@ -472,7 +484,7 @@ class InteractiveServo {
   uint8_t pin_, minAngle_, maxAngle_;
   uint16_t minPulseUs_, maxPulseUs_;
   bool pwmAttached_ = false, active_ = false, hasPosition_ = false, hasStopped_ = false;
-  uint32_t startedAtMs_ = 0, stoppedAtMs_ = 0;
+  uint32_t startedAtMs_ = 0, stoppedAtMs_ = 0, signalDurationMs_ = 0;
   int32_t startAngle_ = 0, currentAngle_ = 0, targetAngle_ = 0;
 };
 
@@ -496,11 +508,13 @@ bool faultObservedThisLoop = false;
 bool faultLevelKnown = false, lastFaultLow = false;
 uint32_t observedFaultEvents = 0, lastFaultEventAtMs = 0;
 bool otaInProgress = false;
+#ifndef MINI_SKIDI_BLE_CONSOLE
 bool wirelessReady = false;
 bool telnetConnected = false;
 uint32_t lastOtaProgressAtMs = 0;
 volatile uint8_t lastWifiDisconnectReason = 0;
 volatile bool wifiDisconnectSeen = false;
+#endif
 
 constexpr size_t SERIAL_LINE_CAPACITY = 96;
 struct LineInput {
@@ -511,7 +525,12 @@ struct LineInput {
 };
 
 LineInput serialInput;
+#ifndef MINI_SKIDI_BLE_CONSOLE
 LineInput telnetInput;
+#endif
+
+enum class ConsoleSource { Usb, Tcp, Ble };
+bool bleMotionActive = false;
 
 void IRAM_ATTR onFaultFalling() {
   portENTER_CRITICAL_ISR(&faultMux);
@@ -578,7 +597,11 @@ void printHelp() {
   Console.printf("  level <left|right|arm> <direction> [duration_ms]  (static level probe, max %u ms)\n",
                  smoke::LEVEL_MAX_DURATION_MS);
   Console.println("  stop left | stop right | stop arm | stop all");
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  Console.println("  status | help | diag; BLE pulses max 500 ms; level via USB");
+#else
   Console.println("  status | help | diag (UDP diagnostics on port 3233)");
+#endif
   Console.println("  Active motor commands refused; wait 1000 ms after stop before restarting");
   Console.printf("  Drive default: %u%%/%u ms; max: %u%%/%u ms\n",
                  smoke::DRIVE_DEFAULT_DUTY_PERCENT, smoke::DRIVE_DEFAULT_DURATION_MS,
@@ -592,6 +615,14 @@ void printHelp() {
 
 void printStatus() {
   const uint32_t nowMs = millis();
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  const auto ble = ble_console::status();
+  Console.printf("STATUS fault=%s, BLE=%s, interval_us=%lu, supervision_ms=%u\n",
+                 digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "ACTIVE" : "clear",
+                 ble.authenticated ? "authenticated" : (ble.connected ? "pairing" : (ble.enabled ? "idle" : "unavailable")),
+                 static_cast<unsigned long>(ble.intervalUnits) * 1250,
+                 static_cast<unsigned>(ble.supervisionUnits) * 10);
+#else
   const String networkName = WiFi.SSID();
   const String networkIp = WiFi.localIP().toString();
   Console.printf(
@@ -603,6 +634,7 @@ void printStatus() {
                  networkIp.c_str(),
                  WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
                  otaInProgress ? "active" : (wirelessReady ? "ready" : "offline"));
+#endif
   Console.printf("  DRV8833 GPIO%u level=%s observed_faults=%lu last_fault_ms=%lu irq_pending=%u; connection unverified, HIGH may be pull-up\n",
                  smoke::PIN_ARM_FAULT, digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "LOW" : "HIGH",
                  static_cast<unsigned long>(observedFaultEvents), static_cast<unsigned long>(lastFaultEventAtMs), faultPending());
@@ -682,11 +714,13 @@ void handleStop(char* const* tokens, const size_t tokenCount) {
 }
 
 bool actuatorStartAllowed() {
+#ifndef MINI_SKIDI_BLE_CONSOLE
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
     stopAll("WiFi disconnected");
     rejectCommand("WiFi link changed; wait for console recovery");
     return false;
   }
+#endif
   if (ledcFailureLatched) {
     stopAll("latched LEDC failure");
     rejectCommand("LEDC failure latched; reset required");
@@ -720,7 +754,7 @@ bool parseDirection(const char* token, const bool isArm, Direction& direction) {
   return false;
 }
 
-void handleMotor(char* const* tokens, const size_t tokenCount) {
+void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   if (!actuatorStartAllowed()) return;
   if (anyServoActive()) { rejectCommand("release servo signal before DC motor commands"); return; }
   if (tokenCount < 3 || tokenCount > 5) {
@@ -751,6 +785,7 @@ void handleMotor(char* const* tokens, const size_t tokenCount) {
                                : smoke::DRIVE_DEFAULT_DUTY_PERCENT;
   uint32_t durationMs = isArm ? smoke::ARM_DEFAULT_DURATION_MS
                               : smoke::DRIVE_DEFAULT_DURATION_MS;
+  if (fromBle && durationMs > ble_console::MotionLimitMs) durationMs = ble_console::MotionLimitMs;
 
   if (tokenCount >= 4 &&
       !parseUnsignedInRange(tokens[3], 1, maxDuty, dutyPercent)) {
@@ -764,9 +799,13 @@ void handleMotor(char* const* tokens, const size_t tokenCount) {
   }
 
 
+  if (fromBle && durationMs > ble_console::MotionLimitMs) {
+    rejectCommand("BLE motor pulses are limited to 500 ms");
+    return;
+  }
   const uint8_t duty = static_cast<uint8_t>(
       (dutyPercent * smoke::PWM_MAX_DUTY) / 100U);
-  motor->start(direction, duty, durationMs, millis());
+  if (motor->start(direction, duty, durationMs, millis()) && fromBle) bleMotionActive = true;
   if (ledcFailureLatched) stopAll("LEDC start failure");
 }
 
@@ -798,7 +837,7 @@ void handleLevel(char* const* tokens, const size_t tokenCount) {
   if (ledcFailureLatched) stopAll("level start failure");
 }
 
-void handleServo(char* const* tokens, size_t tokenCount) {
+void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
   if (tokenCount != 3) { rejectCommand("use: servo bucket|fork <angle>|off"); return; }
   InteractiveServo* servo = std::strcmp(tokens[1], "bucket") == 0 ? &bucketServo :
                             (std::strcmp(tokens[1], "fork") == 0 ? &forkServo : nullptr);
@@ -818,11 +857,12 @@ void handleServo(char* const* tokens, size_t tokenCount) {
     rejectCommand("angle outside this servo's calibrated limits");
     return;
   }
-  servo->start(static_cast<uint8_t>(angle), millis());
+  const uint32_t signalDurationMs = fromBle ? ble_console::MotionLimitMs : smoke::SERVO_SIGNAL_DURATION_MS;
+  if (servo->start(static_cast<uint8_t>(angle), millis(), signalDurationMs) && fromBle) bleMotionActive = true;
   if (ledcFailureLatched) stopAll("servo start failure");
 }
 
-void handleCommand(char* line) {
+void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
   normalizeLowercase(line);
 
   constexpr size_t MAX_TOKENS = 6;
@@ -841,6 +881,19 @@ void handleCommand(char* line) {
   if (tokenCount == 0) {
     return;
   }
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  if (source == ConsoleSource::Usb && tokenCount == 2 &&
+      std::strcmp(tokens[0], "ble") == 0 && std::strcmp(tokens[1], "passkey") == 0) {
+    // Pairing information is local and never enters mirrored output or history.
+    if (ble_console::status().enabled) {
+      Serial.printf("BLE passkey: %06lu\n", static_cast<unsigned long>(ble_console::passkey()));
+    } else {
+      Serial.println("BLE unavailable");
+    }
+    return;
+  }
+#endif
+  const bool fromBle = source == ConsoleSource::Ble;
   if (tokenCount == 1 && (std::strcmp(tokens[0], "status") == 0 || std::strcmp(tokens[0], "diag") == 0)) {
     printStatus();
     return;
@@ -854,15 +907,16 @@ void handleCommand(char* line) {
     return;
   }
   if (std::strcmp(tokens[0], "servo") == 0) {
-    handleServo(tokens, tokenCount);
+    handleServo(tokens, tokenCount, fromBle);
     return;
   }
   if (std::strcmp(tokens[0], "motor") == 0) {
-    handleMotor(tokens, tokenCount);
+    handleMotor(tokens, tokenCount, fromBle);
     return;
   }
   if (std::strcmp(tokens[0], "level") == 0) {
-    handleLevel(tokens, tokenCount);
+    if (fromBle) rejectCommand("level is unavailable over BLE");
+    else handleLevel(tokens, tokenCount);
     return;
   }
   rejectCommand("unknown command");
@@ -870,7 +924,7 @@ void handleCommand(char* line) {
 
 void serviceSafety();
 
-void serviceInput(Stream& input, LineInput& state) {
+void serviceInput(Stream& input, LineInput& state, ConsoleSource source) {
   // Bound each transport's work so even a flood cannot starve timeout/fault checks.
   for (size_t count = 0; count < 32 && input.available() > 0; ++count) {
     serviceSafety();
@@ -887,7 +941,7 @@ void serviceInput(Stream& input, LineInput& state) {
         rejectCommand("invalid or oversized line");
       } else {
         state.line[state.length] = '\0';
-        handleCommand(state.line);
+        handleCommand(state.line, source);
       }
       state.length = 0;
       state.invalid = false;
@@ -911,8 +965,20 @@ void serviceInput(Stream& input, LineInput& state) {
   }
 }
 
-void serviceSerial() { serviceInput(Serial, serialInput); }
+void serviceSerial() { serviceInput(Serial, serialInput, ConsoleSource::Usb); }
 
+#ifdef MINI_SKIDI_BLE_CONSOLE
+void serviceBle() {
+  ble_console::Command command{};
+  if (!ble_console::takeCommand(command)) return;
+  serviceSafety();
+  if (ble_console::commandAllowed(command.session)) {
+    handleCommand(command.text, ConsoleSource::Ble);
+  }
+}
+#endif
+
+#ifndef MINI_SKIDI_BLE_CONSOLE
 void serviceTelnet() {
   if (!wirelessReady) {
     return;
@@ -946,7 +1012,7 @@ void serviceTelnet() {
   }
 
   if (telnetConnected && telnetClient.connected()) {
-    serviceInput(telnetClient, telnetInput);
+    serviceInput(telnetClient, telnetInput, ConsoleSource::Tcp);
   }
 }
 
@@ -1066,11 +1132,23 @@ void serviceWireless() {
   }
 }
 
+#endif  // Mini Skidi Wi-Fi console
+
 void serviceSafety() {
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  const auto bleStop = ble_console::takeStop();
+  if (bleStop == ble_console::Stop::Requested) {
+    char stopCommand[] = "stop all";
+    handleCommand(stopCommand, ConsoleSource::Ble);
+  } else if (bleStop == ble_console::Stop::LinkLost && bleMotionActive) {
+    stopAll("BLE disconnected");
+  }
+#else
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
     stopAll("WiFi disconnected");
     telnetInput = {};
   }
+#endif
   const bool faultIrq = faultPending(true);
   const bool faultLow = digitalRead(smoke::PIN_ARM_FAULT) == LOW;
   const bool newFault = faultIrq || (faultLow && (!faultLevelKnown || !lastFaultLow));
@@ -1099,6 +1177,7 @@ void serviceSafety() {
   const bool bucketOk = bucketServo.update(nowMs);
   const bool forkOk = forkServo.update(nowMs);
   if (!leftOk || !rightOk || !armOk || !bucketOk || !forkOk) stopAll("runtime LEDC failure");
+  if (allOutputsReleased()) bleMotionActive = false;
 }
 
 }  // namespace
@@ -1114,7 +1193,11 @@ void setup() {
   Serial.setTxTimeoutMs(1);
   Diagnostics.begin();
   Console.println();
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  Console.println("Mini Skidi V3.1 - BLE and USB motor console");
+#else
   Console.println("Mini Skidi V3.1 - OTA/raw TCP motor console");
+#endif
   Console.printf("Arduino-ESP32 %s; PWM %lu Hz/%u bit\n",
                  ESP_ARDUINO_VERSION_STR,
                  static_cast<unsigned long>(smoke::PWM_FREQUENCY_HZ),
@@ -1125,12 +1208,18 @@ void setup() {
                   FALLING);
   serviceSafety();
 
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  Console.println(ble_console::begin() ? "BLE starting; type 'ble passkey' via USB to pair"
+                                      : "BLE initialization failed; USB remains available");
+#endif
   printPinMap();
   printStatus();
   printHelp();
   Console.println("READY - waiting for USB commands; CR, LF and CRLF accepted");
   Console.flush();
+#ifndef MINI_SKIDI_BLE_CONSOLE
   beginWireless();
+#endif
 }
 
 void loop() {
@@ -1139,14 +1228,24 @@ void loop() {
   serviceSafety();
   serviceSerial();
   serviceSafety();
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  serviceBle();
+#else
   if (wirelessReady) serviceTelnet();
+#endif
   serviceSafety();
-  // OTA authenticates and writes flash before onStart; never service it powered.
   if (allOutputsReleased()) {
+#ifdef MINI_SKIDI_BLE_CONSOLE
+    ble_console::pump();
+#else
+    // OTA authenticates and writes flash before onStart; never service it powered.
     serviceWireless();
     if (wirelessReady) { Diagnostics.startTransport(); ArduinoOTA.handle(); }
+#endif
   }
   Console.flush();
+#ifndef MINI_SKIDI_BLE_CONSOLE
   Diagnostics.pump();
+#endif
   if (allOutputsReleased()) delay(1);  // Yield between idle polls on battery.
 }

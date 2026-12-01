@@ -10,12 +10,14 @@ a szerző saját licencével érhető el. Az eredeti firmware: https://github.co
 ## Dokumentáció
 
 - [`Mini_Skidi_V3.1_projekt_doksi.md`](Mini_Skidi_V3.1_projekt_doksi.md) – alkatrészek, bekötés, lábkiosztás
-- [`SMOKE_TEST.md`](SMOKE_TEST.md) – a smoke-test firmware használata, WiFi, OTA, hibamonitor
+- [`SMOKE_TEST.md`](SMOKE_TEST.md) – a smoke-test firmware használata, telefonos BLE, WiFi, OTA, hibamonitor
 - [`TESZT_KODOK_TERVE.md`](TESZT_KODOK_TERVE.md), [`INTERAKTIV_MOTORVEZERLES_TERV.md`](INTERAKTIV_MOTORVEZERLES_TERV.md), [`IMPLEMENTACIOS_ATADAS.md`](IMPLEMENTACIOS_ATADAS.md) – tervek és átadási jegyzetek
 
 ## Beállítás
 
-A WiFi- és OTA-adatok nincsenek verziókezelve:
+Az alapértelmezett firmware közvetlenül a telefonhoz csatlakozik BLE-n.
+A párosítás menete és a BLE-parancsok a [smoke-teszt útmutatóban](SMOKE_TEST.md#telefonos-ble)
+vannak. A külön WiFi/OTA szervizmód hitelesítő adatai nincsenek verziókezelve:
 
 ```sh
 cp include/secrets.example.hpp include/secrets.hpp   # WiFi SSID/jelszó, OTA-jelszó
@@ -28,7 +30,8 @@ de a robot nem csatlakozik hálózatra.
 ## Fordítás, feltöltés, tesztek
 
 ```sh
-pio run -e esp32-c3-supermini-smoke -t upload   # USB
+pio run -t upload                              # BLE-firmware feltöltése USB-n
+pio run -e esp32-c3-supermini-smoke -t upload   # WiFi-firmware feltöltése USB-n
 pio run -e esp32-c3-supermini-ota -t upload     # OTA, a secrets.ini jelszavával
 python3 test/run_smoke_tests.py                 # natív firmware-teszt (C++17, ASan/UBSan)
 python3 -m unittest test/monitor_test.py        # hibamonitor tesztjei

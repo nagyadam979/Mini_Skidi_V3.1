@@ -23,7 +23,7 @@ void reset() {
                                smoke::FORK_MAX_ANGLE, smoke::FORK_MIN_PULSE_US, smoke::FORK_MAX_PULSE_US);
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
-  telnetConnected = wifiDisconnectSeen = false;
+  telnetConnected = wifiDisconnectSeen = bleMotionActive = false;
   reportedWifiReason = lastWifiDisconnectReason = 0;
   telnetServer.begins = telnetServer.ends = 0;
   serialInput = telnetInput = {};
@@ -45,9 +45,9 @@ void reset() {
   serialSpace = tcpWriteLimit = 128;
   tcpOutput.clear();
 }
-void command(const char* text) {
+void command(const char* text, ConsoleSource source = ConsoleSource::Usb) {
   std::string line(text);
-  handleCommand(line.data());
+  handleCommand(line.data(), source);
 }
 void input(const std::string& text) {
   Serial.feed(text);
@@ -639,5 +639,44 @@ int main() {
     assert(Serial.output.find("TX=failed/78") != std::string::npos);
     stopped();
   }
-  std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP and bounded output\n";
+  // BLE shares the parser but keeps powered pulses independent of the link timeout.
+  for (const char* frame : {"motor left forward 20 501", "motor arm up 20 1000", "level right forward 500"}) {
+    reset(); command(frame, ConsoleSource::Ble); stopped(); assert(attachCalls == 0);
+  }
+  for (const char* frame : {"motor left forward 20 500", "motor arm up", "servo bucket 90"}) {
+    reset(); command(frame, ConsoleSource::Ble);
+    assert(!allOutputsReleased() && bleMotionActive);
+    clockMs = 499; serviceSafety(); assert(!allOutputsReleased());
+    clockMs = 500; serviceSafety(); stopped(); assert(allOutputsReleased() && !bleMotionActive);
+  }
+
+  // This is the real BLE host-to-loop inbox, driven without a radio or RTOS.
+  ble_console::Inbox inbox;
+  ble_console::Command received{};
+  const ble_console::Command movement{"motor left forward", 0};
+  inbox.beginSession();
+  assert(inbox.enqueue(movement, 0));
+  assert(!inbox.enqueue(movement, 1));
+  assert(!inbox.take(received, 2, false));
+  assert(!inbox.take(received, 3, true));
+
+  assert(inbox.enqueue(movement, UINT32_MAX - 100));
+  assert(inbox.take(received, 99, true));
+  assert(inbox.canRun(received.session));
+  assert(inbox.enqueue(movement, 100));
+  inbox.requestStop();
+  assert(!inbox.canRun(received.session) && !inbox.enqueue(movement, 101));
+  assert(inbox.takeStop() == ble_console::Stop::Requested);
+  assert(!inbox.canRun(received.session) && !inbox.take(received, 102, true));
+
+  assert(inbox.enqueue(movement, 103));
+  inbox.endSession();
+  inbox.beginSession();
+  assert(inbox.takeStop() == ble_console::Stop::LinkLost);
+  assert(!inbox.canRun(received.session) && !inbox.take(received, 104, true));
+  assert(inbox.enqueue(movement, 105));
+  assert(!inbox.take(received, 306, true));
+  assert(inbox.enqueue(movement, 307));
+  assert(inbox.take(received, 308, true) && inbox.canRun(received.session));
+  std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP and BLE inbox/pulse limits\n";
 }
