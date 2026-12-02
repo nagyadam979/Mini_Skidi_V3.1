@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstring>
 #include <esp32-hal-bt-mem.h>  // Retain controller memory when using NimBLE directly.
-#include <esp_random.h>
 #include <host/ble_hs.h>
 #include <host/ble_sm.h>
 #include <host/util/util.h>
@@ -21,6 +20,7 @@ namespace ble_console {
 namespace {
 
 constexpr char DeviceName[] = "Mini Skidi V3.1";
+constexpr uint32_t PairingCode = 123456;
 // Nordic UART UUIDs let BLE terminal apps discover the two characteristics.
 constexpr ble_uuid128_t ServiceUuid = BLE_UUID128_INIT(
     0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e);
@@ -42,7 +42,6 @@ Inbox inbox;
 bool synced = false, authenticated = false, subscribed = false;
 
 bool enabled = false;
-uint32_t pairingCode = 0;
 uint8_t ownAddressType = 0;
 uint16_t txHandle = 0;
 
@@ -194,7 +193,7 @@ int gapEvent(ble_gap_event* event, void*) {
       if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
         ble_sm_io input{};
         input.action = BLE_SM_IOACT_DISP;
-        input.passkey = pairingCode;
+        input.passkey = PairingCode;
         ble_sm_inject_io(event->passkey.conn_handle, &input);
       }
       break;
@@ -259,7 +258,6 @@ void advertise(uint8_t addressType) {
 
 bool begin() {
   if (nimble_port_init() != ESP_OK) return false;
-  pairingCode = 100000 + esp_random() % 900000;
   ble_svc_gap_init();
   ble_svc_gatt_init();
   const int nameResult = ble_svc_gap_device_name_set(DeviceName);
@@ -284,7 +282,7 @@ bool begin() {
   return true;
 }
 
-uint32_t passkey() { return pairingCode; }
+uint32_t passkey() { return PairingCode; }
 
 Status status() {
   portENTER_CRITICAL(&stateMux);

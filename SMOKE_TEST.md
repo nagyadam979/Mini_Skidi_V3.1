@@ -122,8 +122,8 @@ Az `esp32-c3-supermini-ble` az alapértelmezett PlatformIO-környezet. A telefon
 elérhető, a WiFi rádió ki van kapcsolva.
 
 1. Az első párosításhoz emeld fel a lánctalpakat, válaszd le a boost 5 V kimenetét
-   az ESP32 5V/VIN lábáról, és az ESP32-t USB-ről tápláld. A soros konzolba írd be
-   a `ble passkey` parancsot. A hatjegyű kódot a firmware induláskor generálja, és az csak az USB konzolon jelenik meg.
+   az ESP32 5V/VIN lábáról, és az ESP32-t USB-ről tápláld. A firmware rögzített
+   párosítási kódja `123456`. Az USB-soros konzolban a `ble passkey` paranccsal is ellenőrizhető.
 2. Androidon vagy iPhone-on BLE GATT klienssel (például nRF Connect for Mobile)
    keresd meg a robotot, csatlakozz, majd add meg a kódot a telefon párosítási kérésére.
    A hitelesített kapcsolat adatai elmentődnek, így ugyanaz a telefon újracsatlakozáskor
@@ -199,8 +199,8 @@ ugyanazon a hálózaton, és állítsd be a futó firmware-hez tartozó OTA-jels
 ~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble-ota -t upload
 ```
 
-Ha a telefon még nincs párosítva, az újraindult BLE-firmware első párosítási
-kódját USB-n kell lekérni a `ble passkey` paranccsal. Párosított telefonról
+Ha a telefon még nincs párosítva, add meg a `123456` párosítási kódot. A kódot
+az USB-soros konzolon a `ble passkey` paranccsal is ellenőrizheted. Párosított telefonról
 újra bekapcsolható a monitor mód a következő OTA-frissítéshez.
 
 ## WiFi és OTA
