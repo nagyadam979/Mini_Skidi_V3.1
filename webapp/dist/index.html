@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="hu">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#161816">
+  <meta name="description" content="Mini Skidi V3.1 Bluetooth próbamozgatás Androidon.">
+  <title>Mini Skidi V3.1</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="./icon-192.png" width="56" height="56" alt="">
+      <div>
+        <h1>Mini Skidi V3.1</h1>
+        <p>Bluetooth próbamozgatás</p>
+      </div>
+    </header>
+
+    <section class="panel connection" aria-label="Kapcsolat">
+      <p id="connection" role="status">Nincs kapcsolat</p>
+      <p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p>
+      <div class="row">
+        <button id="connect" class="primary" type="button" disabled>Kapcsolódás</button>
+        <button id="disconnect" type="button" disabled>Leválasztás</button>
+      </div>
+      <details>
+        <summary>Első párosítás és telepítés</summary>
+        <p>Nyisd meg Chrome-ban. A menüben válaszd a webapp telepítését, ha a kezdőképernyőről szeretnéd indítani.</p>
+        <p>A Kapcsolódás gomb után válaszd a Mini Skidi V3.1 eszközt. Ha az Android kódot kér, a hatjegyű kódot az ESP USB-konzolján a <code>ble passkey</code> parancs mutatja.</p>
+        <p id="offline" role="status">Offline elérés előkészítése…</p>
+      </details>
+    </section>
+
+    <section class="panel" aria-labelledby="motion">
+      <h2 id="motion">Motorok</h2>
+      <p class="hint">Egy gombnyomás egy 250 ms-os próba 30% PWM-mel.</p>
+      <fieldset id="motors" disabled>
+        <legend class="sr-only">Motorpróbák</legend>
+        <div class="actuator">
+          <h3 id="left">Bal lánctalp</h3>
+          <div class="row" role="group" aria-labelledby="left">
+            <button type="button" data-motor="left" data-direction="forward">Előre</button>
+            <button type="button" data-motor="left" data-direction="reverse">Hátra</button>
+          </div>
+        </div>
+        <div class="actuator">
+          <h3 id="right">Jobb lánctalp</h3>
+          <div class="row" role="group" aria-labelledby="right">
+            <button type="button" data-motor="right" data-direction="forward">Előre</button>
+            <button type="button" data-motor="right" data-direction="reverse">Hátra</button>
+          </div>
+        </div>
+        <div class="actuator">
+          <h3 id="arm">Kar</h3>
+          <div class="row" role="group" aria-labelledby="arm">
+            <button type="button" data-motor="arm" data-direction="up">Fel</button>
+            <button type="button" data-motor="arm" data-direction="down">Le</button>
+          </div>
+        </div>
+      </fieldset>
+    </section>
+
+    <section class="panel" aria-labelledby="servos">
+      <h2 id="servos">Szervók</h2>
+      <p class="hint">A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
+      <form data-servo="bucket">
+        <fieldset class="actuator servo" disabled>
+          <legend class="sr-only">Kanálpróba</legend>
+          <label for="bucket-angle">Kanál szöge (°)</label>
+          <input id="bucket-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+          <button type="submit">Mozgatás</button>
+        </fieldset>
+      </form>
+      <form data-servo="fork">
+        <fieldset class="actuator servo" disabled>
+          <legend class="sr-only">Villapróba</legend>
+          <label for="fork-angle">Villa szöge (°)</label>
+          <input id="fork-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+          <button type="submit">Mozgatás</button>
+        </fieldset>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="diagnosis">
+      <div class="section-head">
+        <h2 id="diagnosis">Diagnosztika</h2>
+        <button id="status" type="button" disabled>Állapot lekérése</button>
+      </div>
+      <details>
+        <summary>Firmware válaszai</summary>
+        <pre id="log" tabindex="0">Még nincs válasz.</pre>
+      </details>
+    </section>
+  </main>
+  <footer>
+    <button id="stop" type="button" disabled>STOP<span>Összes kimenet leállítása</span></button>
+  </footer>
+</body>
+</html>

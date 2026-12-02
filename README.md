@@ -28,6 +28,20 @@ cp secrets.ini.example secrets.ini                   # OTA-feltöltés jelszava 
 `include/secrets.hpp` nélkül a BLE és az USB-konzol működéséhez elegendőek az alapbeállítások.
 A WiFi monitor módhoz töltsd ki a hálózati adatokat.
 
+## Androidos BLE-webapp
+
+A [Mini Skidi webapp](webapp/dist/) állapotlekérésre, egyszeri motor- és
+szervópróbára, valamint az összes kimenet leállítására használható. Nyisd meg az
+alkalmazás HTTPS-címét androidos Chrome-ban, és válaszd a **Kapcsolódás** gombot.
+Új telefonon az Android a firmware [USB-konzolján lekérhető hatjegyű párosítási
+kódot](SMOKE_TEST.md#telefonos-ble) kérheti. A telefon és a robot közötti
+kapcsolat BLE-n működik. Az első online megnyitás után a felület offline is
+betölthető, és a Chrome menüjéből a kezdőképernyőre tehető.
+
+A `webapp/dist/` a statikus forrás és a kiszolgálandó könyvtár. A BLE-átvitel
+és az offline betöltés célzott ellenőrzése a `node --test webapp/ble.test.mjs`
+paranccsal futtatható.
+
 ## Fordítás, feltöltés, tesztek
 
 ```sh
