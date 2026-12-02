@@ -1,4 +1,4 @@
-const cacheName = "mini-skidi-shell-6";
+const cacheName = "mini-skidi-shell-7";
 const scope = self.registration.scope;
 const index = new URL("index.html", scope).href;
 const urls = new Set([
@@ -7,12 +7,13 @@ const urls = new Set([
 ].map((path) => new URL(path, scope).href));
 
 self.addEventListener("install", (event) => {
+  self.skipWaiting();
   event.waitUntil(caches.open(cacheName).then((cache) =>
     cache.addAll([...urls].map((url) => new Request(url, { cache: "reload" })))));
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(caches.keys().then((keys) => Promise.all(keys
+  event.waitUntil(self.clients.claim().then(() => caches.keys()).then((keys) => Promise.all(keys
     .filter((key) => key.startsWith("mini-skidi-shell-") && key !== cacheName)
     .map((key) => caches.delete(key)))));
 });

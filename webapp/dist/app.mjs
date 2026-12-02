@@ -454,6 +454,9 @@ renderPad();
 renderAngles();
 if (!supported) setFeedback("A BLE-vezérléshez nyisd meg a HTTPS-oldalt Androidon, Chrome-ban.");
 if ("serviceWorker" in navigator) {
+  // A new worker takes over at once; reload so the page matches its cache (only if one controlled us).
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener?.("controllerchange", () => { if (hadController) location.reload(); });
   navigator.serviceWorker.register("./sw.js")
     .then(() => navigator.serviceWorker.ready)
     .then(() => { byId("offline").textContent = "A felület offline is megnyitható."; })

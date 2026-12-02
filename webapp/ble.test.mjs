@@ -148,6 +148,7 @@ test("the shell caches the canonical root instead of the redirecting index and s
   const scope = "https://mini-skidi.example/app/";
   const handlers = {};
   const cached = new Map();
+  const events = [];
   const cache = {
     async addAll(requests) {
       for (const request of requests) {
@@ -159,15 +160,25 @@ test("the shell caches the canonical root instead of the redirecting index and s
     async match(key) { return cached.get(typeof key === "string" ? key : key.url); },
   };
   vm.runInNewContext(await readFile(new URL("./dist/sw.js", import.meta.url), "utf8"), {
-    self: { registration: { scope }, addEventListener(name, callback) { handlers[name] = callback; } },
+    self: {
+      registration: { scope },
+      addEventListener(name, callback) { handlers[name] = callback; },
+      skipWaiting() { events.push("skipWaiting"); },
+      clients: { async claim() { events.push("claim"); } },
+    },
     URL,
     Request,
-    caches: { async open() { return cache; } },
+    caches: { async open() { return cache; }, async keys() { return []; } },
     fetch() { throw new Error("offline"); },
   });
   let installed;
   handlers.install({ waitUntil(promise) { installed = promise; } });
   await installed;
+  let activated;
+  handlers.activate({ waitUntil(promise) { activated = promise; } });
+  await activated;
+  // A new version must take over open pages at once instead of waiting for every tab to close.
+  assert.deepEqual(events, ["skipWaiting", "claim"]);
   assert.equal(cached.size, 7);
   assert.ok(cached.has(scope));
   let response;
