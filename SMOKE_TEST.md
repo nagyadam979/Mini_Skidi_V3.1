@@ -89,10 +89,13 @@ servo bucket 90
 servo bucket off
 servo fork 90
 servo fork off
+servojog 50 -20
 stop all
 ```
 
-`bucket`: MG90S, GPIO20; `fork`: SG90, GPIO21. A kiadható szoftveres szög **0–180°**.
+`bucket`: MG90S, GPIO20; `fork`: SG90, GPIO21. A `servo bucket <szög>` kiadható szoftveres
+szöge **0–180°**, a `servo fork <szög>` szöge **0–90°** (a 90° feletti villaszöget a
+firmware elutasítja; a határ az `include/smoke_config.hpp` `FORK_MAX_ANGLE` értéke).
 Egy parancs legfeljebb **1000 ms-ig** ad jelet, utána automatikusan leválasztja;
 ugyanaz a szervó új parancs előtt 1000 ms pihenőt tart. Futó parancs nem hosszabbítható
 ismétléssel. Egyszerre egy szervó próbálható, és szervójel mellett DC-motor nem indul;
@@ -104,6 +107,42 @@ mozgás rámpája nem garantált. Később a firmware az utolsó kiadott jelből
 rámpáz az új célhoz. Ez becsült parancsérték, nincs szög-visszamérés; kikapcsolt jel
 mellett a mechanika elmozdulhat. A jel leválasztása **nem tápmegszakítás**, és nem
 garantál tartónyomatékot vagy annak megszűnését.
+
+### Lassú, joystickszerű vezérlés: `servojog`
+
+```text
+servojog <bucket> <fork>
+```
+
+Két előjeles egész szám, **−100…100**, a maximális szögsebesség százaléka: a `+` növeli,
+a `−` csökkenti a szöget, a `0` tartja a helyzetet. A kitérés a szögsebességet adja
+(nagyobb kitérés = gyorsabb), de 100%-on is csak **60 °/s** (`SERVO_JOG_MAX_DPS`,
+a firmware-ben kényszerített felső korlát). Pontosan két szám kell; nem egész vagy
+tartományon kívüli érték elutasítva, változtatás nélkül. USB-ről és BLE-ről egyaránt
+elfogadott; a `servo` parancs 500 ms-os rámpája helyett ez lassú, folyamatos mozgás.
+
+* A szervónak nincs visszajelzése: a firmware a **becsült szöget** integrálja
+  (`last signal=…` a `status`-ban, formátuma változatlan), és a kanál 0–180°,
+  a villa 0–90° határán megáll; a határnál a kitérés mellett is ott marad.
+* Minden elfogadott `servojog` **500 ms-ra** (`SERVO_JOG_HOLD_MS`) tartja bekapcsolva a
+  jelet; a kliensnek ezen belül kell frissítenie (a `0` is frissít és tartja a helyzetet).
+  A frissítés nem ír ki semmit. Az utolsó elfogadott parancs után 500 ms-mal a jel
+  **leválik** (duty 0, detach, láb LOW; nem tápmegszakítás). Kiírás csak indításkor és
+  leváláskor van: `JOG bucket engaged`, `JOG bucket released at 123.4 deg`. A kitérés
+  az utolsó értékkel a határidőig folytatódik, ezért a gomb elengedésekor `0 0`-t kell küldeni.
+* Leválás után a fizikai helyzet **ismeretlen** (nincs tartónyomaték-garancia, a mechanika
+  elmozdulhat); a becslés megmarad, az újraindítás ugyanabból a becsült szögből kezdődik,
+  **ugrás és az 1 s pihenő nélkül**. A sima `servo <név> <szög>` parancs 1 s pihenője marad.
+* **Első jog bekapcsolás után:** amíg nincs becslés, az első elfogadott `servojog`
+  közvetlenül kiírja a kezdőbecslést (kanál 90°, villa 45°; `BUCKET_JOG_START_ANGLE`,
+  `FORK_JOG_START_ANGLE`). Mivel nincs visszajelzés, ilyenkor a valódi szervó **egyszer
+  megugorhat** ehhez a szöghez, a saját sebességével. Erre a gombot óvatosan indítsd.
+* Egy tengelyre küldött kitérés (a másik `0`) a leválasztott másik szervót **nem** indítja el.
+* A szokásos őrök érvényesek: fault, LEDC-hibaretesz, OTA, monitor-átmenet;
+  aktív DC-motor mellett a `servojog` elutasított, és jog közben a DC-motor- és a sima
+  `servo <név> <szög>` parancs is (foglalt). A `stop all`, `servo <név> off`, DRV8833-fault,
+  OTA, monitor-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
+  BLE-ről indított jog kapcsolatvesztéskor leáll, az 500 ms-os tartás megegyezik a BLE-korláttal.
 
 PWM: 50 Hz, 14 bit. A core 3.3.8 frekvencia/felbontás alapján külön LEDC-timert
 választ a 20 kHz-es DC-jeltől. Szervónként külön kalibrálható a `BUCKET_*` és `FORK_*`
@@ -146,7 +185,9 @@ a sorba. A `stop all` törli a várakozó parancsot és elsőbbséggel állít l
 A 200 ms-nál régebben beérkezett várakozó parancs kiesik.
 
 A BLE-s motor- és szervóimpulzus legfeljebb **500 ms**. Az 500 ms-nál hosszabb
-explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik.
+explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik; a `servojog`
+tartása (500 ms) ugyanezt a korlátot használja, ezért folyamatos mozgáshoz a klienstől
+ismételt `servojog` frissítés kell.
 A `level` statikus mérőpróba USB-ről vagy az aktív monitor mód TCP-konzoljáról érhető el. A
 mozgás egyenként indított, véges impulzusokból áll. A meglévő 1 s pihenőidő továbbra is
 érvényes.

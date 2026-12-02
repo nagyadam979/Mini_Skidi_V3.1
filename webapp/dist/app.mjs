@@ -1,4 +1,4 @@
-import { BleConsole, isAuthenticatedStatus, motorCommand, servoCommand } from "./ble.mjs";
+import { BleConsole, JogSender, isAuthenticatedStatus, jogRates, motorCommand, parseServoStatus, servoCommand } from "./ble.mjs";
 
 const byId = (id) => document.getElementById(id);
 const connectButton = byId("connect");
@@ -9,6 +9,10 @@ const connection = byId("connection");
 const feedback = byId("feedback");
 const log = byId("log");
 const servoForms = [...document.querySelectorAll("form[data-servo]")];
+const pad = byId("pad");
+const knob = byId("knob");
+const jogRate = byId("jog-rate");
+const jogAngles = byId("jog-angles");
 const motionGroups = [byId("motors"), ...servoForms.map((form) => form.querySelector("fieldset"))];
 
 const supported = window.isSecureContext && Boolean(navigator.bluetooth);
@@ -16,6 +20,11 @@ let session;
 let phase = "idle";
 let pending;
 let lines = [];
+let jog;
+let padPointer;
+let stick = { x: 0, y: 0 };
+let angleRequestBusy = false;
+let angles = { bucket: undefined, fork: undefined };
 
 function render() {
   connection.textContent = {
@@ -29,6 +38,87 @@ function render() {
   stopButton.disabled = phase !== "ready" || pending?.kind === "stop";
   statusButton.disabled = phase !== "ready" || Boolean(pending);
   for (const group of motionGroups) group.disabled = statusButton.disabled;
+  const padEnabled = padUsable();
+  pad.setAttribute("aria-disabled", String(!padEnabled));
+  if (!padEnabled && padPointer !== undefined) releasePad();
+}
+
+function padUsable() {
+  return phase === "ready" && Boolean(jog) && !pending;
+}
+
+function padBusy() {
+  return padPointer !== undefined || Boolean(jog?.active);
+}
+
+function speedPercent() {
+  return Number(document.querySelector('input[name="jog-speed"]:checked')?.value ?? 25);
+}
+
+function signed(value) {
+  return value > 0 ? `+${value}` : String(value);
+}
+
+function renderPad() {
+  const { x, y } = stick;
+  const travel = (pad.clientWidth - knob.offsetWidth) / 2;
+  knob.style.transform = `translate(${(x * travel).toFixed(1)}px, ${(-y * travel).toFixed(1)}px)`;
+  pad.dataset.held = String(padPointer !== undefined);
+  const rates = jogRates(x, y, { speedPercent: speedPercent() });
+  jogRate.textContent = `Kanál: ${signed(rates.bucket)} % · Villa: ${signed(rates.fork)} %`;
+  return rates;
+}
+
+function renderAngles() {
+  const show = (value) => (typeof value === "number" ? `${Math.round(value)}°` : "ismeretlen");
+  jogAngles.textContent = `Kanál ≈ ${show(angles.bucket)} · Villa ≈ ${show(angles.fork)}`;
+}
+
+// Visual and state reset only, writes nothing.
+function centrePad() {
+  padPointer = undefined;
+  stick = { x: 0, y: 0 };
+  renderPad();
+}
+
+// The stick is let go: centre it and send the single zero command.
+function releasePad() {
+  const wasHeld = padPointer !== undefined;
+  centrePad();
+  jog?.set(0, 0);
+  return wasHeld;
+}
+
+function moveStick(event) {
+  const rect = pad.getBoundingClientRect();
+  const travel = (rect.width - knob.offsetWidth) / 2;
+  if (travel <= 0) return;
+  let x = (event.clientX - (rect.left + rect.width / 2)) / travel;
+  let y = ((rect.top + rect.height / 2) - event.clientY) / travel;
+  const length = Math.hypot(x, y);
+  if (length > 1) {
+    x /= length;
+    y /= length;
+  }
+  stick = { x, y };
+  const rates = renderPad();
+  jog?.set(rates.bucket, rates.fork);
+}
+
+// One read-only status to refresh the estimated angles. Never while the stick
+// is held or any other write may be in flight.
+function requestAngles() {
+  const active = session;
+  if (phase !== "ready" || !active || !jog || padBusy() || pending || angleRequestBusy) return;
+  angleRequestBusy = true;
+  active.send("status").catch(() => {}).finally(() => { angleRequestBusy = false; });
+}
+
+function receiveServoLine(line) {
+  const servo = parseServoStatus(line);
+  if (!servo) return;
+  angles[servo.servo] = servo.degrees ?? undefined;
+  renderAngles();
 }
 
 function setFeedback(message) {
@@ -47,6 +137,12 @@ function clearPending() {
 function disconnected(message) {
   const active = session;
   session = undefined;
+  jog?.close();
+  jog = undefined;
+  angleRequestBusy = false;
+  angles = { bucket: undefined, fork: undefined };
+  renderAngles();
+  centrePad();
   active?.disconnect();
   phase = "idle";
   clearPending();
@@ -59,6 +155,7 @@ function receiveLine(line) {
   lines.push(line);
   if (lines.length > 60) lines.shift();
   log.textContent = lines.join("\n");
+  receiveServoLine(line);
 
   if (pending?.kind === "status" && isAuthenticatedStatus(line)) {
     clearPending();
@@ -68,6 +165,7 @@ function receiveLine(line) {
     clearPending();
     render();
     setFeedback(line === "STOP all acknowledged" ? "Az ESP visszaigazolta a leállítást." : "Az ESP leállítási hibát jelez. Válaszd le a motortápot.");
+    requestAngles();
   } else if (pending?.kind === "motion") {
     if (/^(STOP (left|right|arm): timeout|SERVO (bucket|fork): signal timeout)/.test(line)) {
       clearPending();
@@ -104,9 +202,13 @@ connectButton.addEventListener("click", async () => {
     setFeedback("Az Android párosítási ablakába az ESP aktuális, hatjegyű kódját írd be. USB-parancs: ble passkey.");
     const status = await attempt.authenticate();
     if (session !== attempt) return;
+    angles = { bucket: undefined, fork: undefined };
+    renderAngles();
+    jog = new JogSender(attempt, { onSettled: requestAngles });
     phase = "ready";
     render();
     showStatus(status);
+    requestAngles();
   } catch (error) {
     if (session !== attempt) return;
     const messages = {
@@ -119,11 +221,16 @@ connectButton.addEventListener("click", async () => {
 
 disconnectButton.addEventListener("click", () => disconnected("A Bluetooth-kapcsolat le lett választva."));
 window.addEventListener("pagehide", () => {
+  releasePad();
   if (session) disconnected("A Bluetooth-kapcsolat le lett választva.");
 });
 
 async function send(command, kind) {
   if (phase !== "ready" || (pending && kind !== "stop")) return;
+  if (kind !== "stop" && padBusy()) {
+    setFeedback("A szervó-joystick használatban van. Engedd el, és várj egy pillanatot, mielőtt másik parancsot küldesz.");
+    return;
+  }
   clearPending();
   const active = session;
   const operation = { kind };
@@ -134,6 +241,7 @@ async function send(command, kind) {
     stop: "STOP kérése…",
   };
   setFeedback(requested[kind]);
+  if (kind === "stop") centrePad();
   render();
   operation.timer = setTimeout(() => {
     if (pending !== operation) return;
@@ -146,7 +254,7 @@ async function send(command, kind) {
     }
   }, 3500);
   try {
-    if (kind === "stop") await active.stop();
+    if (kind === "stop") await (jog ? jog.stop() : active.stop());
     else await active.send(command);
   } catch {
     if (pending !== operation) return;
@@ -160,6 +268,34 @@ async function send(command, kind) {
       "A motorparancs BLE-írása sikertelen. A telefon és az ESP kapcsolatának hosszabb GATT-írást kell támogatnia." :
       "A BLE-írás sikertelen. Ellenőrizd a kapcsolatot és a firmware válaszát.");
   }
+}
+
+pad.addEventListener("pointerdown", (event) => {
+  if (!padUsable() || padPointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
+  event.preventDefault();
+  padPointer = event.pointerId;
+  try { pad.setPointerCapture(event.pointerId); } catch { /* the stick still works inside the pad */ }
+  moveStick(event);
+});
+pad.addEventListener("pointermove", (event) => {
+  if (event.pointerId !== padPointer) return;
+  event.preventDefault();
+  moveStick(event);
+});
+for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  pad.addEventListener(name, (event) => {
+    if (event.pointerId === padPointer) releasePad();
+  });
+}
+pad.addEventListener("contextmenu", (event) => event.preventDefault());
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releasePad(); });
+window.addEventListener("blur", releasePad);
+window.addEventListener("resize", renderPad);
+for (const input of document.querySelectorAll('input[name="jog-speed"]')) {
+  input.addEventListener("change", () => {
+    const rates = renderPad();
+    if (padPointer !== undefined) jog?.set(rates.bucket, rates.fork);
+  });
 }
 
 statusButton.addEventListener("click", () => send("status", "status"));
@@ -177,6 +313,8 @@ for (const form of servoForms) {
 }
 
 render();
+renderPad();
+renderAngles();
 if (!supported) setFeedback("A BLE-vezérléshez nyisd meg a HTTPS-oldalt Androidon, Chrome-ban.");
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js")

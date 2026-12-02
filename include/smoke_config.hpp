@@ -89,15 +89,32 @@ constexpr uint8_t BUCKET_MIN_ANGLE = 0;
 constexpr uint8_t BUCKET_MAX_ANGLE = 180;
 constexpr uint16_t BUCKET_MIN_PULSE_US = 1000;
 constexpr uint16_t BUCKET_MAX_PULSE_US = 2000;
+// The fork mechanism is calibrated for 0..90 degrees only; this also limits `servo fork <angle>`.
+// The pulse mapping stays 1000..2000 us over 0..180 degrees for both servos.
 constexpr uint8_t FORK_MIN_ANGLE = 0;
-constexpr uint8_t FORK_MAX_ANGLE = 180;
+constexpr uint8_t FORK_MAX_ANGLE = 90;
 constexpr uint16_t FORK_MIN_PULSE_US = 1000;
 constexpr uint16_t FORK_MAX_PULSE_US = 2000;
+
+// Joystick-like `servojog <bucket> <fork>` (percent -100..100 of the maximum rate).
+// SERVO_JOG_MAX_DPS is the hard cap at 100%. There is no position feedback: the
+// firmware integrates an estimated angle. The signal stays on SERVO_JOG_HOLD_MS after
+// the last accepted servojog (0% holds position), then it is released (duty 0, detach).
+// Start estimates are used only while the physical position is unknown (first jog
+// after power-up); that first jog may swing the real servo once, at its own speed.
+constexpr uint16_t SERVO_JOG_MAX_DPS = 60;
+constexpr uint16_t SERVO_JOG_HOLD_MS = 500;
+constexpr uint8_t BUCKET_JOG_START_ANGLE = 90;
+constexpr uint8_t FORK_JOG_START_ANGLE = 45;
 
 static_assert(BUCKET_MIN_ANGLE < BUCKET_MAX_ANGLE && BUCKET_MAX_ANGLE <= 180);
 static_assert(FORK_MIN_ANGLE < FORK_MAX_ANGLE && FORK_MAX_ANGLE <= 180);
 static_assert(BUCKET_MIN_PULSE_US > 0 && BUCKET_MIN_PULSE_US < BUCKET_MAX_PULSE_US && BUCKET_MAX_PULSE_US < 1000000U / SERVO_FREQUENCY_HZ);
 static_assert(FORK_MIN_PULSE_US > 0 && FORK_MIN_PULSE_US < FORK_MAX_PULSE_US && FORK_MAX_PULSE_US < 1000000U / SERVO_FREQUENCY_HZ);
+static_assert(SERVO_JOG_MAX_DPS > 0 && SERVO_JOG_MAX_DPS <= 1000, "jog rate cap; also keeps rate*dt within int32");
+static_assert(SERVO_JOG_HOLD_MS > 100 && SERVO_JOG_HOLD_MS <= 500, "must not exceed ble_console::MotionLimitMs");
+static_assert(BUCKET_JOG_START_ANGLE >= BUCKET_MIN_ANGLE && BUCKET_JOG_START_ANGLE <= BUCKET_MAX_ANGLE);
+static_assert(FORK_JOG_START_ANGLE >= FORK_MIN_ANGLE && FORK_JOG_START_ANGLE <= FORK_MAX_ANGLE);
 static_assert(SERVO_RAMP_MS > 0 && SERVO_RAMP_MS < SERVO_SIGNAL_DURATION_MS && SERVO_SIGNAL_DURATION_MS <= 1000);
 
 static_assert(LEVEL_DEFAULT_DURATION_MS > 0 &&

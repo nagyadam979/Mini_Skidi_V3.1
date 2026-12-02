@@ -23,6 +23,156 @@ export function servoCommand(servo, angle) {
   return `servo ${servo} ${angle}`;
 }
 
+const zeroJog = "servojog 0 0";
+
+export function servoJogCommand(bucket, fork) {
+  if (!Number.isFinite(bucket) || !Number.isFinite(fork)) throw new Error("Érvénytelen szervósebesség.");
+  // `|| 0` turns -0 (from Math.round of small negatives) into 0.
+  const percent = (value) => Math.max(-100, Math.min(100, Math.round(value))) || 0;
+  return `servojog ${percent(bucket)} ${percent(fork)}`;
+}
+
+// Stick position (x right, y up, each -1..1) to jog rates in percent of the
+// firmware's maximum jog rate. Radial deadzone with rescale, then a
+// sign-preserving power curve per axis, then the speed factor.
+export function jogRates(x, y, { deadzone = 0.1, speedPercent = 50, curve = 2 } = {}) {
+  const px = Number.isFinite(x) ? x : 0;
+  const py = Number.isFinite(y) ? y : 0;
+  const dead = Math.max(0, Math.min(0.99, deadzone));
+  const speed = Math.max(0, Math.min(100, speedPercent));
+  const magnitude = Math.hypot(px, py);
+  if (magnitude <= dead) return { bucket: 0, fork: 0 };
+  const factor = Math.min(1, (magnitude - dead) / (1 - dead)) / magnitude;
+  const axis = (value) => Math.round(Math.sign(value) * Math.min(1, Math.abs(value * factor)) ** curve * speed) || 0;
+  return { bucket: axis(py), fork: axis(px) };
+}
+
+// Parses `  servo bucket: signal off, last signal=100.000 deg/1555 us (position unknown), GPIO20`.
+// degrees is null when the position is unknown or there is no last signal.
+export function parseServoStatus(line) {
+  const head = /^\s*servo (bucket|fork):(.*)$/.exec(line);
+  if (!head) return undefined;
+  const angle = /last signal=(-?\d+(?:\.\d+)?) deg/.exec(head[2]);
+  const known = angle && !/position unknown/.test(head[2]);
+  return { servo: head[1], degrees: known ? Number(angle[1]) : null };
+}
+
+// Keeps only the latest jog state and writes it every intervalMs while it is
+// non-zero, never with two writes in flight. After release it sends one zero
+// (retried up to maxZeroRetries times if nothing newer was requested) and then
+// goes idle: the firmware releases the servo signal on its own.
+export class JogSender {
+  #client;
+  #intervalMs;
+  #maxZeroRetries;
+  #onSettled;
+  #latest;
+  #active = false;
+  #zeroOwed = false;
+  #zeroRetries = 0;
+  #closed = false;
+  #inflight = false;
+  #timer;
+  #lastStart = -Infinity;
+
+  constructor(client, { intervalMs = 100, maxZeroRetries = 3, onSettled } = {}) {
+    this.#client = client;
+    this.#intervalMs = intervalMs;
+    this.#maxZeroRetries = maxZeroRetries;
+    this.#onSettled = onSettled;
+  }
+
+  get active() {
+    return this.#active || this.#zeroOwed || this.#inflight;
+  }
+
+  set(bucket, fork) {
+    if (this.#closed) return;
+    let command;
+    try {
+      command = servoJogCommand(bucket, fork);
+    } catch {
+      command = zeroJog; // an unusable state must never keep a servo moving
+    }
+    if (command === zeroJog) {
+      if (!this.#active) return;
+      this.#active = false;
+      this.#latest = undefined;
+      this.#zeroOwed = true;
+      this.#zeroRetries = 0;
+      this.#schedule();
+      return;
+    }
+    const wasIdle = !this.#active;
+    this.#active = true;
+    this.#zeroOwed = false;
+    this.#latest = command;
+    if (wasIdle || !this.#timer) this.#schedule(wasIdle);
+  }
+
+  #schedule(immediate = false) {
+    if (this.#closed || this.#inflight) return;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (!this.#active && !this.#zeroOwed) return;
+    if (immediate || (this.#zeroOwed && this.#zeroRetries === 0)) {
+      void this.#run();
+    } else {
+      const wait = Math.max(0, this.#lastStart + this.#intervalMs - performance.now());
+      this.#timer = setTimeout(() => void this.#run(), wait);
+    }
+  }
+
+  async #run() {
+    this.#timer = undefined;
+    if (this.#closed || this.#inflight) return;
+    if (this.#client.connected === false) {
+      this.close();
+      return;
+    }
+    const zero = this.#zeroOwed;
+    const command = zero ? zeroJog : this.#latest;
+    if (!command) return;
+    this.#zeroOwed = false;
+    this.#lastStart = performance.now();
+    this.#inflight = true;
+    try {
+      await this.#client.send(command);
+    } catch {
+      // Dropped on purpose: the next tick supersedes an ordinary write. Only a
+      // zero is repeated, and only while nothing newer has been requested.
+      if (zero && !this.#active && !this.#closed && ++this.#zeroRetries <= this.#maxZeroRetries) this.#zeroOwed = true;
+    } finally {
+      this.#inflight = false;
+    }
+    this.#schedule();
+    if (zero && !this.active && !this.#closed) {
+      try { this.#onSettled?.(); } catch { /* the callback is advisory */ }
+    }
+  }
+
+  // Forget the state without writing anything (the caller sends STOP itself).
+  halt() {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#active = false;
+    this.#zeroOwed = false;
+    this.#latest = undefined;
+  }
+
+  // STOP preempts: no further jog write is started after this call.
+  stop() {
+    this.halt();
+    return this.#client.stop();
+  }
+
+  // Disconnect: cancel the loop and never write again.
+  close() {
+    this.#closed = true;
+    this.halt();
+  }
+}
+
 export class BleConsole {
   #device;
   #rx;
@@ -122,6 +272,10 @@ export class BleConsole {
     this.#decoder = new TextDecoder();
     device?.removeEventListener("gattserverdisconnected", this.#disconnected);
     device?.gatt.disconnect();
+  }
+
+  get connected() {
+    return Boolean(this.#rx);
   }
 
   async send(command) {
