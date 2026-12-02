@@ -107,12 +107,12 @@ garantál tartónyomatékot vagy annak megszűnését.
 
 PWM: 50 Hz, 14 bit. A core 3.3.8 frekvencia/felbontás alapján külön LEDC-timert
 választ a 20 kHz-es DC-jeltől. Szervónként külön kalibrálható a `BUCKET_*` és `FORK_*`
-szöghatár és impulzushossz az `include/smoke_config.hpp` fájlban. Az alap 1000–2000 µs
-impulzusskála változatlan: 0° = 1000 µs, 90° = 1500 µs, 180° = 2000 µs.
-A korábbi 60–120° parancslimit ebből csak körülbelül 1333–1666 µs-ot használt;
-a 0–180° parancs most a teljes 1000–2000 µs skálát használja. A szoftveres szög
-nem bizonyít ugyanekkora fizikai elfordulást: a konkrét szervó és mechanika
-végállásai továbbra is mérés alapján kalibrálandók.
+szöghatár és impulzushossz az `include/smoke_config.hpp` fájlban. Az impulzusskála
+500–2500 µs: 0° = 500 µs, 90° = 1500 µs, 180° = 2500 µs. Az eredeti 1000–2000 µs
+a gyakori hobbiszervóknál (SG90, MG90S) csak körülbelül 90°-os elfordulást adott.
+A szoftveres szög nem bizonyít ugyanekkora fizikai elfordulást: a konkrét szervó és
+mechanika végállásai mérés alapján kalibrálandók. Ha a rudazat a szélső szögeknél
+ütközik, szűkítsd a `BUCKET_*_ANGLE` és `FORK_*_ANGLE` értékeket.
 A fault, TCP/WiFi-szakadás, OTA és LEDC-hibaretesz a szervókra is érvényes.
 
 ## Telefonos BLE

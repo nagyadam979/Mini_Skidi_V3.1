@@ -636,10 +636,10 @@ int main() {
   clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
   clockMs = 1999; command("servo bucket 120"); stopped();
   clockMs = 2000; command("servo bucket 120"); assert(pinDuty[20] == 1229);
-  clockMs = 2250; serviceSafety(); assert(pinDuty[20] == 1297); // 105deg / 1583us.
-  clockMs = 2500; serviceSafety(); assert(pinDuty[20] == 1365); // 120deg / 1666us.
+  clockMs = 2250; serviceSafety(); assert(pinDuty[20] == 1365); // 105deg / 1666us.
+  clockMs = 2500; serviceSafety(); assert(pinDuty[20] == 1502); // 120deg / 1833us.
   command("stop all"); stopped();
-  command("servo fork 60"); assert(pinDuty[21] == 1092); // First target directly:1333us.
+  command("servo fork 60"); assert(pinDuty[21] == 955); // First target directly:1166us.
   otaInProgress = true; command("servo fork off"); stopped(); // Release is always available.
   command("servo bucket 90"); stopped(); otaInProgress = false;
   command("motor left forward"); assert(leftMotor.isActive());
@@ -708,7 +708,7 @@ int main() {
     const int pin = name == "bucket" ? smoke::PIN_BUCKET_SERVO : smoke::PIN_FORK_SERVO;
     for (int angle : {0, 180}) {
       reset(); command(("servo " + name + " " + std::to_string(angle)).c_str());
-      assert(anyServoActive() && pinDuty[pin] == (angle == 0 ? 819 : 1638));
+      assert(anyServoActive() && pinDuty[pin] == (angle == 0 ? 410 : 2048));
       clockMs = 999; serviceSafety(); assert(anyServoActive());
       clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
     }
