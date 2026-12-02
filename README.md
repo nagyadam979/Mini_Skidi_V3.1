@@ -30,7 +30,7 @@ A WiFi monitor módhoz töltsd ki a hálózati adatokat.
 
 ## Androidos BLE-webapp
 
-A [Mini Skidi webapp](https://mini-skidi-ble.amsmart-tech-0047.chatgpt.site)
+A [Mini Skidi webapp](https://nagyadam979.github.io/Mini_Skidi_V3.1/)
 állapotlekérésre, egyszeri motor- és szervópróbára, valamint az összes kimenet
 leállítására használható. Nyisd meg androidos Chrome-ban, és válaszd a
 **Kapcsolódás** gombot. Az oldal bejelentkezés nélkül megnyitható.
