@@ -621,6 +621,9 @@ void printStatus() {
                  ble.authenticated ? "authenticated" : (ble.connected ? "pairing" : (ble.enabled ? "idle" : "unavailable")),
                  static_cast<unsigned long>(ble.intervalUnits) * 1250,
                  static_cast<unsigned>(ble.supervisionUnits) * 10);
+  Console.printf("  BLEDIAG sec_rc=%d enc=%d flags=%u pk=%d repeat=%u disc=%d\n", ble.diagnostics.securityInitiate,
+                 ble.diagnostics.encStatus, ble.diagnostics.encFlags, ble.diagnostics.passkeyAction,
+                 ble.diagnostics.repeatPairing, ble.diagnostics.disconnectReason);
   if (!monitorRequested && !monitorActive) {
     Console.println("  monitor=off, WiFi=off, OTA=offline");
   } else

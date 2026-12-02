@@ -39,6 +39,8 @@ portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t peer = BLE_HS_CONN_HANDLE_NONE;
 uint16_t intervalUnits = 0, supervisionUnits = 0;
 Inbox inbox;
+AuthWatchdog watchdog;
+Diagnostics diagnostics{-1, -1, 0, -1, 0, -1};
 bool synced = false, authenticated = false, subscribed = false;
 
 bool enabled = false;
@@ -120,6 +122,7 @@ void clearConnection() {
   // Called under the lock from the host task. Do not retain partial commands
   // or pre-disconnect commands across a reused BLE connection handle.
   if (peer != BLE_HS_CONN_HANDLE_NONE) inbox.endSession();
+  watchdog.disconnect();
   peer = BLE_HS_CONN_HANDLE_NONE;
   intervalUnits = supervisionUnits = 0;
   authenticated = subscribed = false;
@@ -143,17 +146,24 @@ int gapEvent(ble_gap_event* event, void*) {
       }
       peer = handle;
       inbox.beginSession();
+      watchdog.connect(millis());
+      diagnostics.securityInitiate = diagnostics.encStatus = diagnostics.passkeyAction = -1;
+      diagnostics.encFlags = 0;
       intervalUnits = desc.conn_itvl;
       supervisionUnits = desc.supervision_timeout;
       portEXIT_CRITICAL(&stateMux);
 
       // Start encryption immediately so the phone can show pairing before a
       // command is sent. RX stays locked until a bonded MITM connection exists.
-      ble_gap_security_initiate(handle);
+      const int securityResult = ble_gap_security_initiate(handle);
+      portENTER_CRITICAL(&stateMux);
+      if (peer == handle) diagnostics.securityInitiate = securityResult;
+      portEXIT_CRITICAL(&stateMux);
       break;
     }
     case BLE_GAP_EVENT_DISCONNECT:
       portENTER_CRITICAL(&stateMux);
+      diagnostics.disconnectReason = event->disconnect.reason;
       if (peer == event->disconnect.conn.conn_handle) clearConnection();
       portEXIT_CRITICAL(&stateMux);
       break;
@@ -170,6 +180,9 @@ int gapEvent(ble_gap_event* event, void*) {
         intervalUnits = desc.conn_itvl;
         supervisionUnits = desc.supervision_timeout;
         if (encryptionEvent) {
+          diagnostics.encStatus = event->enc_change.status;
+          diagnostics.encFlags = desc.sec_state.encrypted | (desc.sec_state.authenticated << 1) |
+                                 (desc.sec_state.bonded << 2);
           requestParameters = secured && !authenticated;
           authenticated = secured;
         }
@@ -189,7 +202,22 @@ int gapEvent(ble_gap_event* event, void*) {
       }
       break;
     }
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+      // The phone re-pairs while a stale bond exists (for example after it
+      // forgot the robot). Drop the old bond and let pairing continue.
+      portENTER_CRITICAL(&stateMux);
+      ++diagnostics.repeatPairing;
+      portEXIT_CRITICAL(&stateMux);
+      ble_gap_conn_desc desc{};
+      if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+        ble_store_util_delete_peer(&desc.peer_id_addr);
+      }
+      return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
     case BLE_GAP_EVENT_PASSKEY_ACTION: {
+      portENTER_CRITICAL(&stateMux);
+      diagnostics.passkeyAction = event->passkey.params.action;
+      portEXIT_CRITICAL(&stateMux);
       if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
         ble_sm_io input{};
         input.action = BLE_SM_IOACT_DISP;
@@ -286,7 +314,8 @@ uint32_t passkey() { return PairingCode; }
 
 Status status() {
   portENTER_CRITICAL(&stateMux);
-  const Status result{enabled, peer != BLE_HS_CONN_HANDLE_NONE, authenticated, intervalUnits, supervisionUnits};
+  const Status result{enabled, peer != BLE_HS_CONN_HANDLE_NONE, authenticated, intervalUnits, supervisionUnits,
+                       diagnostics};
   portEXIT_CRITICAL(&stateMux);
   return result;
 }
@@ -346,7 +375,12 @@ void pump() {
   const uint16_t handle = peer;
   const bool canAdvertise = synced && handle == BLE_HS_CONN_HANDLE_NONE;
   const uint8_t addressType = ownAddressType;
+  const bool unauthenticatedTimeout = handle != BLE_HS_CONN_HANDLE_NONE && watchdog.expired(now, authenticated);
   portEXIT_CRITICAL(&stateMux);
+
+  // Terminate outside the lock; the DISCONNECT event clears the link and
+  // advertising resumes. Repeats while pending just return BLE_HS_EALREADY.
+  if (unauthenticatedTimeout) ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
 
   if (canAdvertise && (!advertiseAttempted || now - lastAdvertiseMs >= 250)) {
     advertiseAttempted = true;

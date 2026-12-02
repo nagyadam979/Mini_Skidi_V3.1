@@ -158,6 +158,24 @@ a motor- és szervóimpulzus 500 ms-os korlátja akkor is érvényes. Kapcsolatv
 firmware leállítja a BLE-vel indított mozgást, törli a várakozó parancsot,
 és újra hirdeti a szolgáltatást. Újracsatlakozás után új parancs kell a mozgáshoz.
 
+Ha egy telefon csatlakozik, de **45 s** alatt sem hitelesít (a webalkalmazás 30 s-os
+hitelesítési ablakánál hosszabb, így az első Android-párosítás közben begépelt `123456`
+kód nem szakad meg), a firmware bontja a kapcsolatot, és újra hirdet. A hitelesített
+kapcsolatot ez az időzítő sosem bontja; az időzítő kapcsolatonként újraindul.
+
+A `status` első sora változatlan; a második sor, a `BLEDIAG`, hibakeresési egész számokat
+ad. `sec_rc` a `ble_gap_security_initiate` visszatérési értéke, `enc` az utolsó
+`ENC_CHANGE` állapota, `flags` a biztonsági jelzők bitmaszkja (1 titkosított, 2 hitelesített,
+4 párosított), `pk` az utolsó `PASSKEY_ACTION` művelete, `repeat` az indulás óta kezelt
+ismételt párosítási kérések száma (a robot ilyenkor törli a régi párosítást), `disc` az
+utolsó bontás oka. A `-1` azt jelenti, hogy az adott kapcsolaton még nem történt ilyen
+esemény; a `repeat` és a `disc` kapcsolatok között is megmarad, a többi új kapcsolatnál törlődik.
+
+Ismert viselkedés (macOS-kliens, `bleak`-kel mérve): gyors bontás és újracsatlakozás után a Mac
+néha nem kezdi el a titkosítást. A robot ilyenkor `BLE=pairing` állapotban marad, majd a
+párosítási eljárás 30 s-os időtúllépése (`enc=13`, `disc=534`) után maga bontja a kapcsolatot,
+és újra hirdet. A Security Request ismétlése nem segített. Androidos telefonnal ezt külön ellenőrizni kell.
+
 ### Helyszíni ellenőrzés
 
 - A párosítás után akkus üzemhez húzd ki az USB-t, majd kösd vissza a boostot.

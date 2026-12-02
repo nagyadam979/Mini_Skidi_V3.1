@@ -71,12 +71,50 @@ class Inbox {
   Stop stop_ = Stop::None;
 };
 
+// A connected peer that has not authenticated is cut after UnauthenticatedTimeoutMs
+// so advertising resumes. The value must exceed the webapp's 30 s authenticate
+// window, otherwise a first-time Android pairing could be interrupted. Callers
+// serialize access. The wrap-safe signed difference also tolerates a `now`
+// sampled slightly before connect() ran on another task.
+class AuthWatchdog {
+ public:
+  static constexpr uint32_t UnauthenticatedTimeoutMs = 45000;
+
+  void connect(uint32_t nowMs) {
+    connectedAtMs_ = nowMs;
+    active_ = true;
+  }
+
+  void disconnect() { active_ = false; }
+
+  bool expired(uint32_t nowMs, bool authenticated) const {
+    return active_ && !authenticated &&
+           static_cast<int32_t>(nowMs - connectedAtMs_) > static_cast<int32_t>(UnauthenticatedTimeoutMs);
+  }
+
+ private:
+  uint32_t connectedAtMs_ = 0;
+  bool active_ = false;
+};
+
+// Plain integers recorded by the BLE host task. -1 means "not seen yet on this
+// link"; repeatPairing and disconnectReason persist across links.
+struct Diagnostics {
+  int securityInitiate;    // ble_gap_security_initiate() return code
+  int encStatus;           // last ENC_CHANGE status
+  unsigned encFlags;       // sec_state at ENC_CHANGE: 1 encrypted, 2 authenticated, 4 bonded
+  int passkeyAction;       // last PASSKEY_ACTION action
+  unsigned repeatPairing;  // REPEAT_PAIRING events since boot
+  int disconnectReason;    // last DISCONNECT reason
+};
+
 struct Status {
   bool enabled;
   bool connected;
   bool authenticated;
   uint16_t intervalUnits;  // 1.25 ms
   uint16_t supervisionUnits;  // 10 ms
+  Diagnostics diagnostics;
 };
 
 bool begin();

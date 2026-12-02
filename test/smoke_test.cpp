@@ -10,7 +10,7 @@ bool testEnabled;
 
 bool begin() { testEnabled = true; testInbox.beginSession(); return true; }
 uint32_t passkey() { return 123456; }
-Status status() { return {testEnabled, testEnabled, testEnabled, 24, 600}; }
+Status status() { return {testEnabled, testEnabled, testEnabled, 24, 600, {-1, -1, 0, -1, 0, -1}}; }
 Stop takeStop() { return testInbox.takeStop(); }
 bool takeCommand(Command& command) { return testInbox.take(command, millis(), testEnabled); }
 bool commandAllowed(uint32_t session) { return testEnabled && testInbox.canRun(session); }
@@ -766,6 +766,24 @@ int main() {
   assert(!inbox.take(received, 306, true));
   assert(inbox.enqueue(movement, 307));
   assert(inbox.take(received, 308, true) && inbox.canRun(received.session));
-  std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP and BLE inbox/pulse limits\n";
+
+  // Unauthenticated-link watchdog: strict 45 s boundary, wrap-safe, per connection.
+  ble_console::AuthWatchdog watchdog;
+  constexpr uint32_t limit = ble_console::AuthWatchdog::UnauthenticatedTimeoutMs;
+  static_assert(limit == 45000 && limit > 30000, "must outlast the webapp authenticate window");
+  assert(!watchdog.expired(UINT32_MAX, false));  // never connected
+  watchdog.connect(1000);
+  assert(!watchdog.expired(1000, false) && !watchdog.expired(1000 + limit, false));
+  assert(watchdog.expired(1000 + limit + 1, false));
+  assert(!watchdog.expired(1000 + limit + 1, true) && !watchdog.expired(1000 + 10 * limit, true));
+  assert(!watchdog.expired(999, false));  // `now` sampled just before connect()
+  watchdog.disconnect();
+  assert(!watchdog.expired(1000 + 10 * limit, false));
+  watchdog.connect(1000 + 10 * limit);  // the timer restarts for the next link
+  assert(!watchdog.expired(1000 + 10 * limit + limit, false));
+  assert(watchdog.expired(1000 + 10 * limit + limit + 1, false));
+  watchdog.connect(UINT32_MAX - 100);  // millis() wrap
+  assert(!watchdog.expired(limit - 101, false) && watchdog.expired(limit - 100, false));
+  std::cout << "PASS: real firmware parser, ramp/deadlines, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
 #endif
 }
