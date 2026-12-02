@@ -32,8 +32,8 @@ A WiFi monitor módhoz töltsd ki a hálózati adatokat.
 
 A [Mini Skidi webapp](https://mini-skidi-ble.amsmart-tech-0047.chatgpt.site)
 állapotlekérésre, egyszeri motor- és szervópróbára, valamint az összes kimenet
-leállítására használható. Nyisd meg androidos Chrome-ban, jelentkezz be a privát
-oldalra, és válaszd a **Kapcsolódás** gombot.
+leállítására használható. Nyisd meg androidos Chrome-ban, és válaszd a
+**Kapcsolódás** gombot. Az oldal bejelentkezés nélkül megnyitható.
 Új telefonon az Android a firmware [USB-konzolján lekérhető hatjegyű párosítási
 kódot](SMOKE_TEST.md#telefonos-ble) kérheti. A telefon és a robot közötti
 kapcsolat BLE-n működik. Az első online megnyitás után a felület offline is
