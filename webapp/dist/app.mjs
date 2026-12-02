@@ -1,4 +1,4 @@
-import { BleConsole, JogSender, isAuthenticatedStatus, jogRates, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand } from "./ble.mjs";
+import { BleConsole, JogSender, isAuthenticatedStatus, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand, sliderRate } from "./ble.mjs";
 
 const byId = (id) => document.getElementById(id);
 const connectButton = byId("connect");
@@ -9,9 +9,16 @@ const connection = byId("connection");
 const feedback = byId("feedback");
 const log = byId("log");
 const servoForms = [...document.querySelectorAll("form[data-servo]")];
-const pad = byId("pad");
-const knob = byId("knob");
-const jogRate = byId("jog-rate");
+const servos = ["bucket", "fork"];
+// One vertical joystick per servo. `pointer` is the pointerId that holds it and
+// `position` the deflection -1..1 (up positive); both are 0/undefined at rest.
+const sticks = Object.fromEntries(servos.map((servo) => [servo, {
+  track: byId(`${servo}-track`),
+  knob: byId(`${servo}-knob`),
+  value: byId(`${servo}-value`),
+  pointer: undefined,
+  position: 0,
+}]));
 const jogAngles = byId("jog-angles");
 const speedSet = byId("speed");
 const speedInputs = [...document.querySelectorAll('input[name="jog-speed"]')];
@@ -35,8 +42,6 @@ let phase = "idle";
 let pending;
 let lines = [];
 let jog;
-let padPointer;
-let stick = { x: 0, y: 0 };
 let angleRequestBusy = false;
 let angles = { bucket: undefined, fork: undefined };
 let limits = { bucket: undefined, fork: undefined };
@@ -57,23 +62,27 @@ function render() {
   stopButton.disabled = phase !== "ready" || pending?.kind === "stop";
   statusButton.disabled = phase !== "ready" || Boolean(pending);
   for (const group of motionGroups) group.disabled = statusButton.disabled;
-  const padEnabled = padUsable();
-  pad.setAttribute("aria-disabled", String(!padEnabled));
-  if (!padEnabled && padPointer !== undefined) releasePad();
+  const enabled = sticksUsable();
+  for (const servo of servos) sticks[servo].track.setAttribute("aria-disabled", String(!enabled));
+  if (!enabled && sticksHeld()) releaseAll();
   renderCal();
 }
 
-function padUsable() {
+function sticksUsable() {
   return phase === "ready" && Boolean(jog) && !pending;
 }
 
+function sticksHeld() {
+  return servos.some((servo) => sticks[servo].pointer !== undefined);
+}
+
 function padBusy() {
-  return padPointer !== undefined || Boolean(jog?.active);
+  return sticksHeld() || Boolean(jog?.active);
 }
 
 function speedPercent() {
   const chosen = Number(document.querySelector('input[name="jog-speed"]:checked')?.value ?? slowSpeed);
-  // While a servo is selected for calibration the pad never exceeds "lassú".
+  // While a servo is selected for calibration the joysticks never exceeds "lassú".
   return calServo ? Math.min(chosen, slowSpeed) : chosen;
 }
 
@@ -81,14 +90,29 @@ function signed(value) {
   return value > 0 ? `+${value}` : String(value);
 }
 
-function renderPad() {
-  const { x, y } = stick;
-  const travel = (pad.clientWidth - knob.offsetWidth) / 2;
-  knob.style.transform = `translate(${(x * travel).toFixed(1)}px, ${(-y * travel).toFixed(1)}px)`;
-  pad.dataset.held = String(padPointer !== undefined);
-  const rates = jogRates(x, y, { speedPercent: speedPercent() });
-  jogRate.textContent = `Kanál: ${signed(rates.bucket)} % · Villa: ${signed(rates.fork)} %`;
-  renderCal(); // the calibration buttons wait while the stick is held
+// Signed jog rates (percent of the firmware's maximum) of both joysticks.
+function currentRates() {
+  const capPercent = speedPercent();
+  return {
+    bucket: sliderRate(sticks.bucket.position, { capPercent }),
+    fork: sliderRate(sticks.fork.position, { capPercent }),
+  };
+}
+
+function stickTravel(stick) {
+  return ((stick.track.clientHeight || 0) - (stick.knob.offsetHeight || 0)) / 2;
+}
+
+function renderSticks() {
+  const rates = currentRates();
+  for (const servo of servos) {
+    const stick = sticks[servo];
+    stick.knob.style.transform = `translateY(${(-stick.position * stickTravel(stick)).toFixed(1)}px)`;
+    stick.track.dataset.held = String(stick.pointer !== undefined);
+    stick.track.setAttribute("aria-valuenow", String(rates[servo]));
+    stick.value.textContent = `${signed(rates[servo])} %`;
+  }
+  renderCal(); // the calibration buttons wait while a joystick is held
   return rates;
 }
 
@@ -133,7 +157,7 @@ function renderCal() {
   calReset.dataset.armed = String(resetArmed);
 }
 
-// Selecting a servo caps the pad at the slow speed; deselecting restores the
+// Selecting a servo caps the joysticks at the slow speed; deselecting restores the
 // user's own speed choice.
 function setCalServo(servo) {
   const previous = calServo;
@@ -148,8 +172,8 @@ function setCalServo(servo) {
   speedSet.disabled = Boolean(calServo);
   for (const radio of calRadios) radio.checked = radio.value === (calServo ?? "");
   disarmReset();
-  const rates = renderPad();
-  if (padPointer !== undefined) jog?.set(rates.bucket, rates.fork);
+  const rates = renderSticks();
+  if (sticksHeld()) jog?.set(rates.bucket, rates.fork);
   renderAngles();
 }
 
@@ -159,33 +183,40 @@ function calibrate(action) {
 }
 
 // Visual and state reset only, writes nothing.
-function centrePad() {
-  padPointer = undefined;
-  stick = { x: 0, y: 0 };
-  renderPad();
+function centreSticks() {
+  for (const servo of servos) {
+    sticks[servo].pointer = undefined;
+    sticks[servo].position = 0;
+  }
+  renderSticks();
 }
 
-// The stick is let go: centre it and send the single zero command.
-function releasePad() {
-  const wasHeld = padPointer !== undefined;
-  centrePad();
+// Both joysticks are let go: centre them and send the single zero command.
+function releaseAll() {
+  const wasHeld = sticksHeld();
+  centreSticks();
   jog?.set(0, 0);
   return wasHeld;
 }
 
-function moveStick(event) {
-  const rect = pad.getBoundingClientRect();
-  const travel = (rect.width - knob.offsetWidth) / 2;
-  if (travel <= 0) return;
-  let x = (event.clientX - (rect.left + rect.width / 2)) / travel;
-  let y = ((rect.top + rect.height / 2) - event.clientY) / travel;
-  const length = Math.hypot(x, y);
-  if (length > 1) {
-    x /= length;
-    y /= length;
-  }
-  stick = { x, y };
-  const rates = renderPad();
+// One joystick is let go: it springs back to the centre and the other one's
+// current rate keeps being sent (zero only if nothing is held any more).
+function releaseStick(servo) {
+  const stick = sticks[servo];
+  stick.pointer = undefined;
+  stick.position = 0;
+  const rates = renderSticks();
+  jog?.set(rates.bucket, rates.fork);
+}
+
+function moveStick(servo, event) {
+  const stick = sticks[servo];
+  const travel = stickTravel(stick);
+  if (!(travel > 0)) return;
+  const rect = stick.track.getBoundingClientRect();
+  const offset = ((rect.top + rect.height / 2) - event.clientY) / travel;
+  stick.position = Math.max(-1, Math.min(1, offset));
+  const rates = renderSticks();
   jog?.set(rates.bucket, rates.fork);
 }
 
@@ -252,7 +283,7 @@ function disconnected(message) {
   limits = { bucket: undefined, fork: undefined };
   phase = "idle";
   setCalServo(undefined);
-  centrePad();
+  centreSticks();
   active?.disconnect();
   clearPending();
   render();
@@ -333,7 +364,7 @@ connectButton.addEventListener("click", async () => {
 
 disconnectButton.addEventListener("click", () => disconnected("A Bluetooth-kapcsolat le lett választva."));
 window.addEventListener("pagehide", () => {
-  releasePad();
+  releaseAll();
   if (session) disconnected("A Bluetooth-kapcsolat le lett választva.");
 });
 
@@ -354,7 +385,7 @@ async function send(command, kind) {
     stop: "STOP kérése…",
   };
   setFeedback(requested[kind]);
-  if (kind === "stop") centrePad();
+  if (kind === "stop") centreSticks();
   render();
   operation.timer = setTimeout(() => {
     if (pending !== operation) return;
@@ -389,27 +420,30 @@ async function send(command, kind) {
   }
 }
 
-pad.addEventListener("pointerdown", (event) => {
-  if (!padUsable() || padPointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
-  event.preventDefault();
-  padPointer = event.pointerId;
-  try { pad.setPointerCapture(event.pointerId); } catch { /* the stick still works inside the pad */ }
-  moveStick(event);
-});
-pad.addEventListener("pointermove", (event) => {
-  if (event.pointerId !== padPointer) return;
-  event.preventDefault();
-  moveStick(event);
-});
-for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
-  pad.addEventListener(name, (event) => {
-    if (event.pointerId === padPointer) releasePad();
+for (const servo of servos) {
+  const stick = sticks[servo];
+  stick.track.addEventListener("pointerdown", (event) => {
+    if (!sticksUsable() || stick.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
+    event.preventDefault();
+    stick.pointer = event.pointerId;
+    try { stick.track.setPointerCapture(event.pointerId); } catch { /* the joystick still works inside the track */ }
+    moveStick(servo, event);
   });
+  stick.track.addEventListener("pointermove", (event) => {
+    if (event.pointerId !== stick.pointer) return;
+    event.preventDefault();
+    moveStick(servo, event);
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    stick.track.addEventListener(name, (event) => {
+      if (event.pointerId === stick.pointer) releaseStick(servo);
+    });
+  }
+  stick.track.addEventListener("contextmenu", (event) => event.preventDefault());
 }
-pad.addEventListener("contextmenu", (event) => event.preventDefault());
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releasePad(); });
-window.addEventListener("blur", releasePad);
-window.addEventListener("resize", renderPad);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releaseAll(); });
+window.addEventListener("blur", releaseAll);
+window.addEventListener("resize", renderSticks);
 for (const radio of calRadios) radio.addEventListener("change", () => { if (radio.checked) setCalServo(radio.value); });
 for (const [button, action] of [[calMin, "min"], [calMax, "max"]]) {
   button.addEventListener("click", () => {
@@ -430,8 +464,8 @@ calReset.addEventListener("click", () => {
 });
 for (const input of speedInputs) {
   input.addEventListener("change", () => {
-    const rates = renderPad();
-    if (padPointer !== undefined) jog?.set(rates.bucket, rates.fork);
+    const rates = renderSticks();
+    if (sticksHeld()) jog?.set(rates.bucket, rates.fork);
   });
 }
 
@@ -450,7 +484,7 @@ for (const form of servoForms) {
 }
 
 render();
-renderPad();
+renderSticks();
 renderAngles();
 if (!supported) setFeedback("A BLE-vezérléshez nyisd meg a HTTPS-oldalt Androidon, Chrome-ban.");
 if ("serviceWorker" in navigator) {

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import * as ble from "./dist/ble.mjs";
-import { BleConsole, JogSender, jogRates, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand, servoJogCommand } from "./dist/ble.mjs";
+import { BleConsole, JogSender, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand, servoJogCommand, sliderRate } from "./dist/ble.mjs";
 
 const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -207,35 +207,58 @@ test("servoJogCommand formats, rounds, clamps and normalises negative zero", () 
   }
 });
 
-test("jogRates has a rescaled radial deadzone, a squared curve and independent axes", () => {
-  assert.deepEqual(jogRates(0, 0), { bucket: 0, fork: 0 });
-  assert.deepEqual(jogRates(0.07, -0.07), { bucket: 0, fork: 0 });
-  assert.deepEqual(jogRates(0.1, 0), { bucket: 0, fork: 0 });
-  assert.deepEqual(jogRates(0, 0.11), { bucket: 0, fork: 0 });
-  assert.deepEqual(jogRates(0, 1, { speedPercent: 100 }), { bucket: 100, fork: 0 });
-  assert.deepEqual(jogRates(0, 1), { bucket: 50, fork: 0 });
-  assert.deepEqual(jogRates(0, -1, { speedPercent: 25 }), { bucket: -25, fork: 0 });
-  assert.deepEqual(jogRates(1, 0, { speedPercent: 25 }), { bucket: 0, fork: 25 });
-  assert.deepEqual(jogRates(-1, 0, { speedPercent: 100 }), { bucket: 0, fork: -100 });
-  const half = jogRates(0, 0.5, { speedPercent: 100 }).bucket;
-  assert.ok(half > 0 && half < 50, `half deflection gave ${half}`);
-  assert.ok(jogRates(0, 0.5, { speedPercent: 100, curve: 1 }).bucket > half);
-  // Monotonic in deflection and sign-symmetric.
+test("sliderRate has a deadzone, a floor above the servo deadband, a linear ramp and a cap", () => {
+  // Deadzone (inclusive) stops the servo.
+  for (const x of [0, 0.03, -0.08, 0.08]) assert.equal(sliderRate(x), 0);
+  assert.equal(sliderRate(0.09), 10); // just outside: the floor, never below it
+  assert.equal(sliderRate(-0.09), -10);
+  // Full deflection gives the cap, either way.
+  assert.equal(sliderRate(1), 25);
+  assert.equal(sliderRate(-1), -25);
+  assert.equal(sliderRate(1, { capPercent: 100 }), 100);
+  assert.equal(sliderRate(-1, { capPercent: 50 }), -50);
+  // Linear: halfway between deadzone and full deflection is halfway floor..cap.
+  assert.equal(sliderRate(0.54, { capPercent: 100 }), 55);
+  assert.equal(sliderRate(-0.54, { capPercent: 100 }), -55);
+  assert.equal(sliderRate(0.54, { capPercent: 50, floorPercent: 0 }), 25);
+  // Strictly linear before rounding: equal steps in x give (nearly) equal steps in rate.
+  const a = sliderRate(0.3, { capPercent: 100 });
+  const b = sliderRate(0.5, { capPercent: 100 });
+  const c = sliderRate(0.7, { capPercent: 100 });
+  assert.ok(Math.abs((b - a) - (c - b)) <= 1, `${a} ${b} ${c}`);
+  // Monotonic and sign-symmetric, always within floor..cap once outside the deadzone.
   let previous = 0;
-  for (let y = 0.1; y <= 1.0001; y += 0.05) {
-    const { bucket } = jogRates(0, y, { speedPercent: 100 });
-    assert.ok(bucket >= previous);
-    assert.equal(jogRates(0, -y, { speedPercent: 100 }).bucket, -bucket || 0);
-    previous = bucket;
+  for (let x = 0.09; x <= 1.0001; x += 0.01) {
+    const rate = sliderRate(x, { capPercent: 60 });
+    assert.ok(rate >= previous && rate >= 10 && rate <= 60, `${x} gave ${rate}`);
+    assert.equal(sliderRate(-x, { capPercent: 60 }), -rate);
+    previous = rate;
   }
-  // Outside the unit circle is clamped to full deflection.
-  assert.deepEqual(jogRates(0, 5, { speedPercent: 100 }), { bucket: 100, fork: 0 });
-  assert.deepEqual(jogRates(3, 4, { speedPercent: 100 }), { bucket: 64, fork: 36 });
-  const diagonal = jogRates(0.7071, 0.7071, { speedPercent: 100 });
-  assert.equal(diagonal.bucket, diagonal.fork);
-  assert.ok(diagonal.bucket > 0 && diagonal.bucket <= 100);
-  assert.deepEqual(jogRates(NaN, undefined), { bucket: 0, fork: 0 });
-  assert.equal(Object.is(jogRates(-0.2, -0.2).bucket, -0), false);
+  // Out of range deflection is clamped.
+  assert.equal(sliderRate(7), 25);
+  assert.equal(sliderRate(-7, { capPercent: 100 }), -100);
+  // Options: custom deadzone and floor.
+  assert.equal(sliderRate(0.2, { deadzone: 0.2 }), 0);
+  assert.equal(sliderRate(0.21, { deadzone: 0.2, floorPercent: 5 }), 5);
+});
+
+test("sliderRate never returns -0 or a non-finite number and copes with odd input and options", () => {
+  for (const x of [NaN, Infinity, -Infinity, undefined, null, "0.5", {}]) {
+    const rate = sliderRate(x);
+    if (Number.isFinite(x)) continue;
+    assert.equal(Object.is(rate, 0), true, `${String(x)} gave ${rate}`);
+  }
+  assert.equal(Object.is(sliderRate(-0), 0), true);
+  assert.equal(Object.is(sliderRate(-0.05), 0), true);
+  assert.equal(Object.is(sliderRate(-1, { capPercent: 0 }), 0), true);
+  assert.equal(Object.is(sliderRate(-0.5, { capPercent: -5 }), 0), true);
+  // A cap below the floor lowers the floor: the result is then the cap everywhere outside the deadzone.
+  assert.equal(sliderRate(0.09, { capPercent: 6 }), 6);
+  assert.equal(sliderRate(1, { capPercent: 6 }), 6);
+  assert.equal(sliderRate(-0.5, { capPercent: 6, floorPercent: 20 }), -6);
+  // The cap is clamped to 0..100.
+  assert.equal(sliderRate(1, { capPercent: 250 }), 100);
+  assert.equal(sliderRate(1, { capPercent: NaN }), 0);
 });
 
 test("servo status lines give the last signal angle unless the position is unknown", () => {
@@ -498,7 +521,7 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
     const listeners = {};
     return {
       id, listeners, textContent: "", disabled: false, hidden: false, checked: false, value: "", dataset: {}, style: {},
-      clientWidth: 200, offsetWidth: 50,
+      clientWidth: 72, clientHeight: 200, offsetWidth: 56, offsetHeight: 50,
       addEventListener(name, callback) { (listeners[name] ??= []).push(callback); },
       setAttribute(name, value) { this[`attr:${name}`] = value; },
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
@@ -574,14 +597,18 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
     disconnect() { this.connected = false; },
   };
   const navigator = { bluetooth: { requestDevice: async () => device } };
-  const window = { isSecureContext: true, addEventListener() {} };
+  const windowListeners = {};
+  const window = { isSecureContext: true, addEventListener(name, callback) { (windowListeners[name] ??= []).push(callback); } };
   const source = (await readFile(new URL("./dist/app.mjs", import.meta.url), "utf8")).replace(/^import .* from "\.\/ble\.mjs";$/m, `const { ${Object.keys(ble).join(", ")} } = __ble;`);
   assert.ok(source.includes("__ble"), "the import line of app.mjs was not recognised");
   vm.runInNewContext(source, { __ble: ble, document, window, navigator, performance, ...clock });
 
   const settle = () => wait(25);
   const app = {
-    writes, state, clock, speedRadios, calRadios, settle,
+    writes, state, clock, speedRadios, document,
+    fireWindow(name) { for (const callback of windowListeners[name] ?? []) callback({}); },
+    fireDocument(name) { for (const callback of documentListeners[name] ?? []) callback({}); },
+ calRadios, settle,
     el: byId,
     text: (id) => byId(id).textContent,
     async connect() { await byId("connect").fire("click"); await settle(); },
@@ -590,8 +617,19 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
       await calRadios.find((radio) => radio.value === servo).fire("change");
     },
     async press(id) { await byId(id).fire("click"); await settle(); },
-    async hold(x, y) { await byId("pad").fire("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100 + x * 75, clientY: 100 - y * 75 }); },
-    async release() { await byId("pad").fire("pointerup", { pointerId: 1 }); await settle(); },
+    // A touch on one joystick: value -1..1 (up positive); the track is 200 px tall, the knob travels +-75 px.
+    async hold(servo, value, pointerId = servo === "bucket" ? 1 : 2) {
+      await byId(`${servo}-track`).fire("pointerdown", { pointerId, pointerType: "touch", clientX: 36, clientY: 100 - value * 75 });
+    },
+    async drag(servo, value, pointerId = servo === "bucket" ? 1 : 2) {
+      await byId(`${servo}-track`).fire("pointermove", { pointerId, pointerType: "touch", clientX: 36, clientY: 100 - value * 75 });
+    },
+    async release(servo, pointerId = servo === "bucket" ? 1 : 2, name = "pointerup") {
+      await byId(`${servo}-track`).fire(name, { pointerId });
+      await settle();
+    },
+    jogWrites: () => writes.filter((command) => command.startsWith("servojog ")),
+    knob: (servo) => byId(`${servo}-knob`).style.transform,
     async refresh() { await byId("status").fire("click"); await settle(); },
   };
   return app;
@@ -700,34 +738,223 @@ test("page wiring: Gyári határok needs two presses within four seconds", async
   assert.equal(app.text("cal-reset"), "Gyári határok");
 });
 
-test("page wiring: the pad is capped to the slow speed while a servo is selected and the buttons wait for the held pad", async () => {
+test("page wiring: the joysticks are capped to the slow speed while a servo is selected and the buttons wait for a held joystick", async () => {
   const app = await loadApp({ speed: "100" });
   await app.connect();
-  await app.hold(0, 1);
-  assert.equal(app.text("jog-rate"), "Kanál: +100 % · Villa: 0 %");
-  await app.release();
+  await app.hold("bucket", 1);
+  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.text("fork-value"), "0 %");
+  await app.release("bucket");
   await app.select("bucket");
   assert.equal(app.speedRadios.find((radio) => radio.checked).value, "25");
   assert.equal(app.el("speed").disabled, true);
   assert.equal(app.el("cal-note").hidden, false);
   app.writes.length = 0;
-  await app.hold(0, 1);
-  assert.equal(app.text("jog-rate"), "Kanál: +25 % · Villa: 0 %");
+  await app.hold("bucket", 1);
+  assert.equal(app.text("bucket-value"), "+25 %");
   await wait(10);
   assert.equal(app.writes[0], "servojog 25 0");
   assert.equal(app.el("cal-min").disabled, true); // held
   await app.press("cal-min");
   assert.ok(!app.writes.some((command) => command.startsWith("servocal")));
-  await app.release();
-  assert.deepEqual(app.writes.slice(-2), ["servojog 0 0", "status"]); // one angle refresh after the pad settles
+  await app.release("bucket");
+  assert.deepEqual(app.writes.slice(-2), ["servojog 0 0", "status"]); // one angle refresh after the joysticks settle
   assert.equal(app.el("cal-min").disabled, false);
   await app.select(""); // back to normal
   assert.equal(app.speedRadios.find((radio) => radio.checked).value, "100");
   assert.equal(app.el("speed").disabled, false);
   assert.equal(app.el("cal-note").hidden, true);
-  await app.hold(0, 1);
-  assert.equal(app.text("jog-rate"), "Kanál: +100 % · Villa: 0 %");
-  await app.release();
+  await app.hold("fork", 1);
+  assert.equal(app.text("fork-value"), "+100 %");
+  await app.release("fork");
+});
+
+test("page wiring: the knob position is the amplitude and the percent is linear between the floor and the cap", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  assert.equal(app.text("bucket-value"), "0 %");
+  await app.hold("bucket", 0.05); // inside the deadzone
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.knob("bucket"), "translateY(-3.8px)");
+  await app.drag("bucket", 0.081); // just outside the deadzone: the 10 % floor
+  assert.equal(app.text("bucket-value"), "+10 %");
+  await app.drag("bucket", 0.54);
+  assert.equal(app.text("bucket-value"), "+55 %");
+  assert.equal(app.knob("bucket"), "translateY(-40.5px)");
+  await app.drag("bucket", -0.54);
+  assert.equal(app.text("bucket-value"), "-55 %");
+  assert.equal(app.knob("bucket"), "translateY(40.5px)");
+  await app.drag("bucket", 3); // dragging past the end is clamped
+  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.knob("bucket"), "translateY(-75.0px)");
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 100 0");
+  await app.release("bucket");
+  assert.equal(app.knob("bucket"), "translateY(0.0px)");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+});
+
+test("page wiring: two simultaneous pointers drive both servos, releasing one keeps the other, both released sends 0 0 once", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  app.writes.length = 0;
+  await app.hold("bucket", 1); // 100
+  await app.hold("fork", -0.54); // -55
+  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.text("fork-value"), "-55 %");
+  await wait(10);
+  assert.deepEqual(app.jogWrites(), ["servojog 100 0"]); // the second write is paced by the single-in-flight sender
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 100 -55");
+  // Moving the first one does not disturb the second one.
+  await app.drag("bucket", 0.54);
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 55 -55");
+  assert.equal(app.text("fork-value"), "-55 %");
+  // Releasing the bucket keeps the fork value.
+  await app.release("bucket");
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 0 -55");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("fork-value"), "-55 %");
+  assert.ok(!app.jogWrites().includes("servojog 0 0"));
+  // A stale pointer id on the released track does nothing; the fork still moves.
+  await app.drag("bucket", 1, 1);
+  assert.equal(app.text("bucket-value"), "0 %");
+  await app.drag("fork", 1);
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 0 100");
+  // Releasing the last one sends exactly one zero, then nothing.
+  await app.release("fork");
+  await wait(250);
+  assert.equal(app.jogWrites().filter((command) => command === "servojog 0 0").length, 1);
+  assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+});
+
+test("page wiring: each joystick only follows its own pointer", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  await app.hold("bucket", 0.54, 7);
+  await app.hold("fork", -0.54, 8);
+  // Events of the other finger's id on a track are ignored.
+  await app.drag("bucket", 1, 8);
+  await app.drag("fork", 1, 7);
+  assert.equal(app.text("bucket-value"), "+55 %");
+  assert.equal(app.text("fork-value"), "-55 %");
+  await app.release("bucket", 8); // wrong id: nothing is released
+  assert.equal(app.text("bucket-value"), "+55 %");
+  await app.release("bucket", 7);
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("fork-value"), "-55 %");
+  await app.release("fork", 8);
+});
+
+test("page wiring: calibration buttons wait while either joystick is held or settling", async () => {
+  const app = await loadApp();
+  await app.connect();
+  await app.select("bucket");
+  const disabled = () => app.el("cal-min").disabled;
+  assert.equal(disabled(), false);
+  await app.hold("fork", 1);
+  assert.equal(disabled(), true);
+  await app.hold("bucket", 1);
+  await app.release("fork");
+  assert.equal(disabled(), true); // the bucket is still held
+  await app.release("bucket");
+  assert.equal(disabled(), false);
+  // Settling: while the zero write is still in flight the buttons stay disabled.
+  await app.hold("fork", 1);
+  await wait(10);
+  await app.el("fork-track").fire("pointerup", { pointerId: 2 });
+  assert.equal(disabled(), true);
+  await app.settle();
+  assert.equal(disabled(), false);
+});
+
+test("page wiring: pointercancel and lost capture release only their own joystick", async () => {
+  for (const name of ["pointercancel", "lostpointercapture"]) {
+    const app = await loadApp({ speed: "100" });
+    await app.connect();
+    await app.hold("bucket", 1);
+    await app.hold("fork", 1);
+    await wait(10);
+    await app.release("bucket", 1, name);
+    await wait(120);
+    assert.equal(app.jogWrites().at(-1), "servojog 0 100", name); // the other one stays
+    assert.equal(app.text("bucket-value"), "0 %", name);
+    assert.equal(app.text("fork-value"), "+100 %", name);
+    await app.release("fork", 2, name);
+    await wait(120);
+    assert.equal(app.jogWrites().at(-1), "servojog 0 0", name);
+    assert.equal(app.jogWrites().filter((command) => command === "servojog 0 0").length, 1, name);
+  }
+});
+
+test("page wiring: a hidden page and window blur release both joysticks at once", async () => {
+  for (const how of ["hidden", "blur"]) {
+    const app = await loadApp({ speed: "100" });
+    await app.connect();
+    await app.hold("bucket", 1);
+    await app.hold("fork", -1);
+    await wait(10);
+    if (how === "hidden") {
+      app.document.visibilityState = "hidden";
+      app.fireDocument("visibilitychange");
+    } else {
+      app.fireWindow("blur");
+    }
+    await wait(250);
+    assert.equal(app.text("bucket-value"), "0 %", how);
+    assert.equal(app.text("fork-value"), "0 %", how);
+    assert.equal(app.jogWrites().at(-1), "servojog 0 0", how);
+    assert.equal(app.jogWrites().filter((command) => command === "servojog 0 0").length, 1, how);
+  }
+});
+
+test("page wiring: a disconnect centres both joysticks and writes nothing more", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  await app.hold("bucket", 1);
+  await app.hold("fork", 1);
+  await wait(10);
+  await app.el("disconnect").fire("click");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("fork-value"), "0 %");
+  assert.equal(app.knob("bucket"), "translateY(0.0px)");
+  const count = app.writes.length;
+  await wait(250);
+  assert.equal(app.writes.length, count);
+  await app.hold("bucket", 1); // disabled while disconnected
+  assert.equal(app.text("bucket-value"), "0 %");
+});
+
+test("page wiring: STOP centres both joysticks and preempts jog writes", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  await app.hold("bucket", 1);
+  await app.hold("fork", 1);
+  await wait(10);
+  await app.press("stop");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("fork-value"), "0 %");
+  assert.ok(app.writes.includes("stop all"));
+  const jogCount = app.jogWrites().length;
+  await wait(250);
+  assert.equal(app.jogWrites().length, jogCount);
+});
+
+test("page wiring: changing the speed while a joystick is held re-applies the cap", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  await app.hold("fork", 1);
+  assert.equal(app.text("fork-value"), "+100 %");
+  for (const radio of app.speedRadios) radio.checked = radio.value === "25";
+  await app.speedRadios[0].fire("change");
+  assert.equal(app.text("fork-value"), "+25 %");
+  await wait(120);
+  assert.equal(app.jogWrites().at(-1), "servojog 0 25");
+  await app.release("fork");
 });
 
 test("page wiring: disconnecting clears the calibration state and the limits", async () => {

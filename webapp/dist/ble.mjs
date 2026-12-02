@@ -39,19 +39,21 @@ export function servoJogCommand(bucket, fork) {
   return `servojog ${percent(bucket)} ${percent(fork)}`;
 }
 
-// Stick position (x right, y up, each -1..1) to jog rates in percent of the
-// firmware's maximum jog rate. Radial deadzone with rescale, then a
-// sign-preserving power curve per axis, then the speed factor.
-export function jogRates(x, y, { deadzone = 0.1, speedPercent = 50, curve = 2 } = {}) {
-  const px = Number.isFinite(x) ? x : 0;
-  const py = Number.isFinite(y) ? y : 0;
-  const dead = Math.max(0, Math.min(0.99, deadzone));
-  const speed = Math.max(0, Math.min(100, speedPercent));
-  const magnitude = Math.hypot(px, py);
-  if (magnitude <= dead) return { bucket: 0, fork: 0 };
-  const factor = Math.min(1, (magnitude - dead) / (1 - dead)) / magnitude;
-  const axis = (value) => Math.round(Math.sign(value) * Math.min(1, Math.abs(value * factor)) ** curve * speed) || 0;
-  return { bucket: axis(py), fork: axis(px) };
+// One-dimensional joystick deflection x (-1..1, anything non-finite is 0) to a
+// signed jog rate in percent of the firmware's maximum. The deadzone around the
+// centre stops the servo; outside it the rate grows linearly with the
+// deflection from floorPercent (just above the servo's own deadband, so it does
+// not hum) to capPercent (the chosen speed) at full deflection.
+export function sliderRate(x, { deadzone = 0.08, capPercent = 25, floorPercent = 10 } = {}) {
+  const position = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
+  const dead = Math.max(0, Math.min(0.99, Number.isFinite(deadzone) ? deadzone : 0));
+  const cap = Number.isFinite(capPercent) ? Math.max(0, Math.min(100, capPercent)) : 0;
+  const floor = Math.max(0, Math.min(Number.isFinite(floorPercent) ? floorPercent : 0, cap));
+  const magnitude = Math.abs(position);
+  if (magnitude <= dead) return 0;
+  const t = Math.max(0, Math.min(1, (magnitude - dead) / (1 - dead)));
+  // `|| 0` turns -0 into 0.
+  return Math.sign(position) * Math.round(floor + (cap - floor) * t) || 0;
 }
 
 // Parses `  servo bucket: signal off, last signal=100.000 deg/1555 us (position unknown), GPIO20`.

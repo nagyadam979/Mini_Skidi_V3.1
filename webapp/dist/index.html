@@ -38,15 +38,23 @@
 
     <section class="panel" aria-labelledby="jog">
       <h2 id="jog">Szervók (lassú joystick)</h2>
-      <p class="hint">Fel: a kanál szöge nő, le: csökken. Jobbra: a villa szöge nő, balra: csökken. Minél jobban kitérítesz, annál gyorsabb a mozgás. Az első mozgatáskor, a robot bekapcsolása után a szervó egyszer a kezdőszögre lendülhet.</p>
-      <div id="pad" class="pad" role="group" aria-label="Szervó joystick: fel-le a kanál, jobbra-balra a villa" aria-disabled="true">
-        <span class="pad-label top" aria-hidden="true">Kanál ▲</span>
-        <span class="pad-label bottom" aria-hidden="true">Kanál ▼</span>
-        <span class="pad-label left" aria-hidden="true">◀ Villa</span>
-        <span class="pad-label right" aria-hidden="true">Villa ▶</span>
-        <div id="knob" class="knob"></div>
+      <p class="hint">Két külön joystick: húzd a gombot felfelé vagy lefelé. Fel: a szög nő, le: csökken. Minél messzebb húzod a középtől, annál gyorsabb a mozgás, középen a szervó megáll. Elengedéskor a gomb visszaugrik középre. Mindkét ujjal egyszerre is használhatod. Az első mozgatáskor, a robot bekapcsolása után a szervó egyszer a kezdőszögre lendülhet.</p>
+      <div class="sticks" role="group" aria-label="Szervó joystickok">
+        <div class="stick">
+          <span id="bucket-name" class="stick-name">Kanál</span>
+          <div id="bucket-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="bucket-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
+            <div id="bucket-knob" class="knob"></div>
+          </div>
+          <span id="bucket-value" class="stick-value" aria-live="off">0 %</span>
+        </div>
+        <div class="stick">
+          <span id="fork-name" class="stick-name">Villa</span>
+          <div id="fork-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="fork-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
+            <div id="fork-knob" class="knob"></div>
+          </div>
+          <span id="fork-value" class="stick-value" aria-live="off">0 %</span>
+        </div>
       </div>
-      <p id="jog-rate" class="readout" aria-live="off">Kanál: 0 % · Villa: 0 %</p>
       <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
       <fieldset id="speed" class="speed">
         <legend>Sebesség</legend>
@@ -54,7 +62,7 @@
         <label><input type="radio" name="jog-speed" value="50"><span>közepes</span></label>
         <label><input type="radio" name="jog-speed" value="100"><span>gyors</span></label>
       </fieldset>
-      <p class="hint">Maximális szögsebesség: lassú 15, közepes 30, gyors 60 °/s. A becsült szöget a firmware tartja számon.</p>
+      <p class="hint">Maximális szögsebesség teljes kitérítésnél: lassú 15, közepes 30, gyors 60 °/s. A becsült szöget a firmware tartja számon.</p>
     </section>
 
     <section class="panel" aria-labelledby="cal">
