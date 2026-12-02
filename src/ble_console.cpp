@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <algorithm>
 #include <cstring>
+#include <esp32-hal-bt-mem.h>  // Retain controller memory when using NimBLE directly.
 #include <esp_random.h>
 #include <host/ble_hs.h>
 #include <host/ble_sm.h>
