@@ -21,7 +21,7 @@
 #include "diagnostics.hpp"
 
 static_assert(smoke::SERVO_JOG_HOLD_MS <= ble_console::MotionLimitMs,
-              "a BLE servo jog must not outlive the BLE motion limit");
+              "a BLE servo jog rate must expire within the BLE motion limit (the held position may stay longer)");
 
 namespace {
 
@@ -442,29 +442,32 @@ class InteractiveServo {
     return true;
   }
 
-  // Joystick-like control: `percent` (-100..100) of SERVO_JOG_MAX_DPS sets the rate of the
-  // estimated angle; the signal is held SERVO_JOG_HOLD_MS after the last call. The caller
-  // has already applied the actuator guards and rejected a busy plain `servo` command.
+  // Joystick-like control: `percent` (-100..100) of SERVO_JOG_MAX_DPS sets the TARGET rate of
+  // the estimated angle; the real rate follows it with a SERVO_JOG_ACCEL_DPS2 limit. No call
+  // for SERVO_JOG_HOLD_MS drops the target to 0 (eased stop); the pulse then keeps holding the
+  // position until SERVO_JOG_IDLE_RELEASE_MS after the last call. The caller has already
+  // applied the actuator guards and rejected a busy plain `servo` command.
   // There is no position feedback. With no estimate yet, the first engagement writes the
   // default start angle directly, so after power-up the physical servo may swing once to
   // that angle at its own speed. An existing estimate is re-written without a jump, and
-  // SERVO_REST_MS is not applied on this path.
+  // SERVO_REST_MS is not applied on this path. A call while engaged only changes the target.
   bool jog(int percent, uint32_t nowMs) {
     if (percent > 100) percent = 100;
     if (percent < -100) percent = -100;
     if (ledcFailureLatched || (active_ && !jogMode_)) return false;
-    if (active_ && !updateJog(nowMs)) return false;  // Apply the old rate up to now (or expire it).
+    if (active_ && !updateJog(nowMs)) return false;  // Advance the old motion to now (or release it).
     if (!active_) {
       if (!attachPwm()) return false;
       pwmAttached_ = active_ = jogMode_ = true;
       if (!hasPosition_) currentAngle_ = clampMdeg(static_cast<int32_t>(jogStartAngle_) * 1000);
       remainder_ = 0;
+      rateMdps_ = 0;
       lastUpdateMs_ = nowMs;
       if (!writePosition()) return false;
       hasPosition_ = true;
       Console.printf("JOG %s engaged\n", name_);
     }
-    rateMdps_ = static_cast<int32_t>(percent) * smoke::SERVO_JOG_MAX_DPS * 10;
+    targetRateMdps_ = static_cast<int32_t>(percent) * smoke::SERVO_JOG_MAX_DPS * 10;
     jogRefreshedAtMs_ = nowMs;
     return true;
   }
@@ -495,7 +498,7 @@ class InteractiveServo {
     }
     if (active_) { hasStopped_ = true; stoppedAtMs_ = millis(); }
     active_ = jogMode_ = false;
-    rateMdps_ = remainder_ = 0;
+    rateMdps_ = targetRateMdps_ = remainder_ = 0;
     lastDuty_ = kNoDuty;
     beginSafe();
     if (!ok) {
@@ -529,38 +532,88 @@ class InteractiveServo {
     Console.printf("ERROR servo %s: PWM attach failed; reset required\n", name_);
     return false;
   }
-  // Integrates the jog rate since the last update (wrap-safe, never past the deadline),
-  // keeps sub-milli-degree remainders so slow rates still move, and releases the signal
-  // exactly when the hold time since the last accepted jog has elapsed.
-  bool updateJog(uint32_t nowMs) {
-    uint32_t dtMs = static_cast<uint32_t>(nowMs - lastUpdateMs_);
-    const bool expired = static_cast<uint32_t>(nowMs - jogRefreshedAtMs_) >= smoke::SERVO_JOG_HOLD_MS;
-    if (expired) {
-      const uint32_t used = static_cast<uint32_t>(lastUpdateMs_ - jogRefreshedAtMs_);
-      dtMs = used < smoke::SERVO_JOG_HOLD_MS ? smoke::SERVO_JOG_HOLD_MS - used : 0;
+  // Moves the eased rate toward `targetMdps` for `dtMs` (at most SERVO_JOG_ACCEL_DPS2, i.e.
+  // that many milli-deg/s per ms) and integrates the exact area under the rate (trapezoid,
+  // closed form) into the estimate, in 1/2000 milli-degree units carried in remainder_.
+  // Returns true if a limit stopped the motion.
+  bool advanceJog(uint32_t dtMs, int32_t targetMdps) {
+    if (dtMs == 0) return false;
+    const int32_t low = static_cast<int32_t>(minAngle_) * 1000, high = static_cast<int32_t>(maxAngle_) * 1000;
+    if ((currentAngle_ <= low && targetMdps < 0) || (currentAngle_ >= high && targetMdps > 0)) {
+      rateMdps_ = remainder_ = 0;  // Pushing into an end stop: no motion, and leaving it must not lag.
+      return true;
     }
+    constexpr int32_t accel = smoke::SERVO_JOG_ACCEL_DPS2;  // mdeg/s per ms
+    const int32_t r0 = rateMdps_, diff = targetMdps - r0;
+    const int32_t absDiff = diff < 0 ? -diff : diff;
+    const int64_t maxChange = static_cast<int64_t>(accel) * dtMs;
+    int64_t area2;  // 2 * integral of the rate, in mdps*ms
+    if (absDiff <= maxChange) {  // The target is reached inside this interval.
+      area2 = 2 * static_cast<int64_t>(targetMdps) * dtMs -
+              static_cast<int64_t>(diff) * absDiff / accel;
+      rateMdps_ = targetMdps;
+    } else {
+      const int32_t r1 = r0 + (diff < 0 ? -1 : 1) * static_cast<int32_t>(maxChange);
+      area2 = static_cast<int64_t>(r0 + r1) * dtMs;
+      rateMdps_ = r1;
+    }
+    const int64_t total = remainder_ + area2;
+    const int32_t step = static_cast<int32_t>(total / 2000);  // area2 is mdeg * 2000
+    remainder_ = static_cast<int32_t>(total - static_cast<int64_t>(step) * 2000);
+    int32_t next = currentAngle_ + step;
+    if (next < low || next > high) {
+      next = next < low ? low : high;
+      rateMdps_ = remainder_ = 0;  // Reached an end stop.
+      currentAngle_ = next;
+      return true;
+    }
+    currentAngle_ = next;
+    return false;
+  }
+  // Advances the jog to `nowMs` (wrap-safe, never past a deadline). Two deadlines run from
+  // the last accepted jog: after SERVO_JOG_HOLD_MS the target rate is 0 (the rate then eases
+  // to a stop and the pulse holds the position), after SERVO_JOG_IDLE_RELEASE_MS the signal
+  // is released. The pulse is rewritten only when it moved SERVO_JOG_MIN_STEP_COUNTS from the
+  // last written duty, and exactly when the rate is 0 or a limit was hit.
+  bool updateJog(uint32_t nowMs) {
+    const uint32_t from = static_cast<uint32_t>(lastUpdateMs_ - jogRefreshedAtMs_);
+    const uint32_t sinceCmd = static_cast<uint32_t>(nowMs - jogRefreshedAtMs_);
+    const bool release = sinceCmd >= smoke::SERVO_JOG_IDLE_RELEASE_MS;
+    const uint32_t to = release ? smoke::SERVO_JOG_IDLE_RELEASE_MS : sinceCmd;
     lastUpdateMs_ = nowMs;
-    if (rateMdps_ != 0 && dtMs != 0) {
-      remainder_ += rateMdps_ * static_cast<int32_t>(dtMs);  // mdeg/s * ms = mdeg * 1000
-      const int32_t step = remainder_ / 1000;
-      remainder_ -= step * 1000;
-      int32_t next = currentAngle_ + step;
-      const int32_t low = static_cast<int32_t>(minAngle_) * 1000, high = static_cast<int32_t>(maxAngle_) * 1000;
-      if (next < low || next > high) { next = next < low ? low : high; remainder_ = 0; }
-      if (next != currentAngle_) {
-        currentAngle_ = next;
-        if (!expired && !writePosition()) return false;
+    bool clamped = false;
+    if (to > from) {
+      if (from < smoke::SERVO_JOG_HOLD_MS) {
+        const uint32_t live = (to < smoke::SERVO_JOG_HOLD_MS ? to : smoke::SERVO_JOG_HOLD_MS) - from;
+        clamped = advanceJog(live, targetRateMdps_);
+      }
+      if (to >= smoke::SERVO_JOG_HOLD_MS) {  // Deadman: no refresh, so ease to a stop.
+        targetRateMdps_ = 0;
+        const uint32_t idle = to - (from > smoke::SERVO_JOG_HOLD_MS ? from : smoke::SERVO_JOG_HOLD_MS);
+        clamped = advanceJog(idle, 0) || clamped;
       }
     }
-    if (!expired) return true;
+    if (!release) return writeJogPosition(rateMdps_ == 0 || clamped);
     const bool ok = stop();
     Console.printf("JOG %s released at %ld.%ld deg\n", name_, static_cast<long>(currentAngle_ / 1000),
                    static_cast<long>(currentAngle_ % 1000 / 100));
     return ok;
   }
-  bool writePosition() {
+  uint32_t dutyNow() const {
     constexpr uint32_t periodUs = 1000000U / smoke::SERVO_FREQUENCY_HZ;
-    const uint32_t duty = (pulseWidthUs() * (1U << smoke::SERVO_RESOLUTION_BITS) + periodUs / 2U) / periodUs;
+    return (pulseWidthUs() * (1U << smoke::SERVO_RESOLUTION_BITS) + periodUs / 2U) / periodUs;
+  }
+  // Jog pulse update that stays below the servo's deadband while moving slowly.
+  bool writeJogPosition(bool exact) {
+    const uint32_t duty = dutyNow();
+    if (!exact && lastDuty_ != kNoDuty) {
+      const int32_t moved = static_cast<int32_t>(duty) - static_cast<int32_t>(lastDuty_);
+      if ((moved < 0 ? -moved : moved) < static_cast<int32_t>(smoke::SERVO_JOG_MIN_STEP_COUNTS)) return true;
+    }
+    return writeDuty(duty);
+  }
+  bool writePosition() { return writeDuty(dutyNow()); }
+  bool writeDuty(uint32_t duty) {
     if (duty == lastDuty_) return true;  // Touch the peripheral only when the pulse changes.
     if (ledcWrite(pin_, duty)) { lastDuty_ = duty; return true; }
     ledcFailureLatched = true;
@@ -579,7 +632,8 @@ class InteractiveServo {
   uint32_t startedAtMs_ = 0, stoppedAtMs_ = 0, signalDurationMs_ = 0;
   uint32_t lastUpdateMs_ = 0, jogRefreshedAtMs_ = 0, lastDuty_ = kNoDuty;
   int32_t startAngle_ = 0, currentAngle_ = 0, targetAngle_ = 0;
-  int32_t rateMdps_ = 0, remainder_ = 0;  // Jog rate (milli-degrees/s) and sub-step carry.
+  // Jog: eased rate and commanded target (milli-degrees/s), sub-step carry (1/2000 mdeg).
+  int32_t rateMdps_ = 0, targetRateMdps_ = 0, remainder_ = 0;
 };
 
 InteractiveServo bucketServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MIN_ANGLE,
@@ -686,6 +740,15 @@ bool anyMotorActive() {
 
 bool anyServoActive() { return bucketServo.isActive() || forkServo.isActive(); }
 
+// A DC motor command takes over from servos that are only jog-held (joystick control), so the
+// tracks never wait for the servo hold to expire. A plain `servo <angle>` command is not taken over.
+bool releaseJoggingServosForMotor() {
+  for (InteractiveServo* servo : {&bucketServo, &forkServo}) {
+    if (servo->isJogging()) servo->stop();
+  }
+  return !ledcFailureLatched && !anyServoActive();
+}
+
 bool allOutputsReleased() {
   return leftMotor.isReleased() && rightMotor.isReleased() && armMotor.isReleased() &&
          bucketServo.isReleased() && forkServo.isReleased();
@@ -727,8 +790,8 @@ void printHelp() {
   Console.println("  servo bucket|fork <angle>|off; stop all also releases servo signals");
   Console.printf("  Servo limits (default): bucket %u..%u deg, fork %u..%u deg; 1000 ms signal then 1000 ms rest\n",
                  smoke::BUCKET_MIN_ANGLE, smoke::BUCKET_MAX_ANGLE, smoke::FORK_MIN_ANGLE, smoke::FORK_MAX_ANGLE);
-  Console.printf("  servojog <bucket> <fork>  -100..100 %% of %u deg/s; hold %u ms then release\n",
-                 smoke::SERVO_JOG_MAX_DPS, smoke::SERVO_JOG_HOLD_MS);
+  Console.printf("  servojog <bucket> <fork>  -100..100 %% of %u deg/s, eased; holds, off after %u ms idle\n",
+                 smoke::SERVO_JOG_MAX_DPS, smoke::SERVO_JOG_IDLE_RELEASE_MS);
   Console.println("  servocal bucket|fork min|max|reset  set end stop from the estimate (-2 deg margin); no args: show");
   Console.println("  One servo at a time; DC motors and servo signals are mutually exclusive");
   Console.printf("  level <left|right|arm> <direction> [duration_ms]  (static level probe, max %u ms)\n",
@@ -915,7 +978,11 @@ bool parseDirection(const char* token, const bool isArm, Direction& direction) {
 
 void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   if (!actuatorStartAllowed()) return;
-  if (anyServoActive()) { rejectCommand("release servo signal before DC motor commands"); return; }
+  if (anyServoActive() && !releaseJoggingServosForMotor()) {
+    if (ledcFailureLatched) stopAll("servo release failure");
+    else rejectCommand("release servo signal before DC motor commands");
+    return;
+  }
   if (tokenCount < 3 || tokenCount > 5) {
     rejectCommand(
         "use: motor <left|right|arm> <direction> [duty] [duration]");
@@ -974,7 +1041,11 @@ void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
 // be blamed on the PWM peripheral. Same fault/OTA/servo guards and stop paths.
 void handleLevel(char* const* tokens, const size_t tokenCount) {
   if (!actuatorStartAllowed()) return;
-  if (anyServoActive()) { rejectCommand("release servo signal before DC motor commands"); return; }
+  if (anyServoActive() && !releaseJoggingServosForMotor()) {
+    if (ledcFailureLatched) stopAll("servo release failure");
+    else rejectCommand("release servo signal before DC motor commands");
+    return;
+  }
   if (tokenCount < 3 || tokenCount > 4) {
     rejectCommand("use: level <left|right|arm> <direction> [duration_ms]");
     return;

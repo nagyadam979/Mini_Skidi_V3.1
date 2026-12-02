@@ -101,12 +101,24 @@ constexpr uint16_t FORK_MAX_PULSE_US = 2000;
 
 // Joystick-like `servojog <bucket> <fork>` (percent -100..100 of the maximum rate).
 // SERVO_JOG_MAX_DPS is the hard cap at 100%. There is no position feedback: the
-// firmware integrates an estimated angle. The signal stays on SERVO_JOG_HOLD_MS after
-// the last accepted servojog (0% holds position), then it is released (duty 0, detach).
+// firmware integrates an estimated angle.
+// * The real rate follows the commanded rate with SERVO_JOG_ACCEL_DPS2 (speeding up,
+//   slowing down and reversing); 0..60 deg/s takes 60/240 = 0.25 s.
+// * If no servojog refreshes a servo for SERVO_JOG_HOLD_MS, its target rate becomes 0
+//   (eased stop); this never keeps a stale rate running.
+// * The pulse then keeps holding the position until SERVO_JOG_IDLE_RELEASE_MS after the
+//   last accepted servojog (0% counts), and only then the signal is released (duty 0,
+//   detach). stop all, servo off, BLE link loss, monitor transitions, faults and OTA
+//   release at once.
+// * While moving, the duty is rewritten only after it moved SERVO_JOG_MIN_STEP_COUNTS LEDC
+//   counts (servo deadband); at rate 0 or an end stop the exact value is written.
 // Start estimates are used only while the physical position is unknown (first jog
 // after power-up); that first jog may swing the real servo once, at its own speed.
 constexpr uint16_t SERVO_JOG_MAX_DPS = 60;
 constexpr uint16_t SERVO_JOG_HOLD_MS = 500;
+constexpr uint16_t SERVO_JOG_ACCEL_DPS2 = 240;
+constexpr uint8_t SERVO_JOG_MIN_STEP_COUNTS = 3;
+constexpr uint16_t SERVO_JOG_IDLE_RELEASE_MS = 3000;
 constexpr uint8_t BUCKET_JOG_START_ANGLE = 90;
 constexpr uint8_t FORK_JOG_START_ANGLE = 45;
 
@@ -122,6 +134,11 @@ static_assert(BUCKET_MIN_PULSE_US > 0 && BUCKET_MIN_PULSE_US < BUCKET_MAX_PULSE_
 static_assert(FORK_MIN_PULSE_US > 0 && FORK_MIN_PULSE_US < FORK_MAX_PULSE_US && FORK_MAX_PULSE_US < 1000000U / SERVO_FREQUENCY_HZ);
 static_assert(SERVO_JOG_MAX_DPS > 0 && SERVO_JOG_MAX_DPS <= 1000, "jog rate cap; also keeps rate*dt within int32");
 static_assert(SERVO_JOG_HOLD_MS > 100 && SERVO_JOG_HOLD_MS <= 500, "must not exceed ble_console::MotionLimitMs");
+static_assert(SERVO_JOG_ACCEL_DPS2 > 0 && SERVO_JOG_ACCEL_DPS2 <= 10000, "jog acceleration, mdeg/s per ms");
+static_assert(SERVO_JOG_MIN_STEP_COUNTS >= 1 && SERVO_JOG_MIN_STEP_COUNTS <= 20, "jog duty step, LEDC counts");
+static_assert(SERVO_JOG_IDLE_RELEASE_MS >= SERVO_JOG_HOLD_MS + 1000U * SERVO_JOG_MAX_DPS / SERVO_JOG_ACCEL_DPS2 + 100U &&
+              SERVO_JOG_IDLE_RELEASE_MS <= 60000U,
+              "the held position must outlast the deadman and the eased stop");
 static_assert(BUCKET_JOG_START_ANGLE >= BUCKET_MIN_ANGLE && BUCKET_JOG_START_ANGLE <= BUCKET_MAX_ANGLE);
 static_assert(FORK_JOG_START_ANGLE >= FORK_MIN_ANGLE && FORK_JOG_START_ANGLE <= FORK_MAX_ANGLE);
 static_assert(SERVO_CAL_MARGIN_DEG > 0 && SERVO_CAL_MIN_SPAN_DEG > 2 * SERVO_CAL_MARGIN_DEG);

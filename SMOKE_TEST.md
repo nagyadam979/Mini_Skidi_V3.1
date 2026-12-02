@@ -121,16 +121,39 @@ a `−` csökkenti a szöget, a `0` tartja a helyzetet. A kitérés a szögsebes
 a firmware-ben kényszerített felső korlát). Pontosan két szám kell; nem egész vagy
 tartományon kívüli érték elutasítva, változtatás nélkül. USB-ről és BLE-ről egyaránt
 elfogadott; a `servo` parancs 500 ms-os rámpája helyett ez lassú, folyamatos mozgás.
+A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorláttal (simítva) közelít.
 
 * A szervónak nincs visszajelzése: a firmware a **becsült szöget** integrálja
   (`last signal=…` a `status`-ban, formátuma változatlan), és a kanál 0–180°,
   a villa 0–90° határán megáll; a határnál a kitérés mellett is ott marad.
-* Minden elfogadott `servojog` **500 ms-ra** (`SERVO_JOG_HOLD_MS`) tartja bekapcsolva a
-  jelet; a kliensnek ezen belül kell frissítenie (a `0` is frissít és tartja a helyzetet).
-  A frissítés nem ír ki semmit. Az utolsó elfogadott parancs után 500 ms-mal a jel
-  **leválik** (duty 0, detach, láb LOW; nem tápmegszakítás). Kiírás csak indításkor és
-  leváláskor van: `JOG bucket engaged`, `JOG bucket released at 123.4 deg`. A kitérés
-  az utolsó értékkel a határidőig folytatódik, ezért a gomb elengedésekor `0 0`-t kell küldeni.
+* **Simított sebesség:** a tényleges szögsebesség a célsebességet legfeljebb
+  `SERVO_JOG_ACCEL_DPS2` = **240 °/s²** gyorsulással követi, gyorsításkor, lassításkor és
+  irányváltáskor egyaránt (0 → 60 °/s: 0,25 s; előjelváltás −60 ↔ +60 °/s: 0,5 s, a nullán át).
+  Mozgás közben egy új `servojog` csak a célsebességet változtatja, a becslés folytonos.
+  Határnak ütközve a sebesség 0, és a határról is nulláról indulva gyorsul el visszafelé.
+  Egész számokkal számol, a milli-fok alatti maradékot megtartja, a `millis()` átfordulása
+  nem okoz hibát.
+* **Holtjáték-barát jelfrissítés:** a szervó a PWM-kitöltést csak akkor kapja meg, ha az
+  legalább `SERVO_JOG_MIN_STEP_COUNTS` = **3 LEDC-számláló** (~3,7 µs) távolságra van az
+  utoljára kiírt értéktől. Így lassú mozgásnál nem 1 számlálónyi (a holtjáték alatti)
+  lépések zümmögtetik a szervót. Ha a sebesség 0-ra ért, vagy a végállás határt ért,
+  a pontos végértéket írja ki, így a tartott helyzet pontos. A becsült szög mindvégig
+  milli-fok pontosságú; 0% célnál a tartott szervó nem sodródik és nem ír újra.
+* **Két határidő, az utolsó elfogadott `servojog`-tól számítva** (a `0` is frissít és tartja a
+  helyzetet; a frissítés nem ír ki semmit):
+  * **Sebesség-holtember** `SERVO_JOG_HOLD_MS` = **500 ms**: ha ennyi ideig nem érkezik
+    frissítés, a célsebesség 0 lesz, és a sebesség a fenti gyorsulással lecsengve megáll
+    (soha nem „megy tovább”). A jel ilyenkor **bekapcsolva marad** és tartja a helyzetet.
+  * **Helyzettartás** `SERVO_JOG_IDLE_RELEASE_MS` = **3000 ms**: az utolsó elfogadott
+    parancs után 3 s-mal a jel **leválik** (duty 0, detach, láb LOW; nem tápmegszakítás).
+    Kiírás csak indításkor és leváláskor van: `JOG bucket engaged`,
+    `JOG bucket released at 123.4 deg`. Egy 3 s-on belüli újabb `servojog` (akár `0 0`)
+    újraindítja a számlálót, és ugrás nélkül folytatja ugyanabból a pulzusból.
+  * A gomb elengedésekor ezért elég `0 0`-t küldeni; az eddigi „az utolsó értékkel
+    folytatódik” viselkedés megszűnt. Ha a kliens a helyzetet 3 s-nál tovább akarja
+    tartani, 200 ms-onként küldjön `servojog 0 0`-t (az app oldali életjel).
+  * **Azonnali leválás** marad: `stop all`, `servo <név> off`, BLE-kapcsolatvesztés,
+    monitor-átmenet, fault/LEDC-hiba, OTA és WiFi-kiesés; ezek a tartást nem várják meg.
 * Leválás után a fizikai helyzet **ismeretlen** (nincs tartónyomaték-garancia, a mechanika
   elmozdulhat); a becslés megmarad, az újraindítás ugyanabból a becsült szögből kezdődik,
   **ugrás és az 1 s pihenő nélkül**. A sima `servo <név> <szög>` parancs 1 s pihenője marad.
@@ -143,7 +166,9 @@ elfogadott; a `servo` parancs 500 ms-os rámpája helyett ez lassú, folyamatos 
   aktív DC-motor mellett a `servojog` elutasított, és jog közben a DC-motor- és a sima
   `servo <név> <szög>` parancs is (foglalt). A `stop all`, `servo <név> off`, DRV8833-fault,
   OTA, monitor-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
-  BLE-ről indított jog kapcsolatvesztéskor leáll, az 500 ms-os tartás megegyezik a BLE-korláttal.
+  BLE-ről indított jog kapcsolatvesztéskor azonnal leáll (a tartott helyzet is BLE-mozgásnak számít);
+  a sebesség-holtember (500 ms) megegyezik a BLE-korláttal, a helyzettartás 3 s-ig
+  a `ble_console` módosítása nélkül, csak a `main.cpp`-ban valósul meg.
 
 ### Végállás-kalibráció: `servocal`
 
@@ -258,9 +283,11 @@ a sorba. A `stop all` törli a várakozó parancsot és elsőbbséggel állít l
 A 200 ms-nál régebben beérkezett várakozó parancs kiesik.
 
 A BLE-s motor- és szervóimpulzus legfeljebb **500 ms**. Az 500 ms-nál hosszabb
-explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik; a `servojog`
-tartása (500 ms) ugyanezt a korlátot használja, ezért folyamatos mozgáshoz a klienstől
-ismételt `servojog` frissítés kell.
+explicit motoridőt a firmware elutasítja. A szervójel 500 ms után leválik. A `servojog`
+sebesség-holtembere (500 ms) ugyanezt a korlátot használja, ezért folyamatos mozgáshoz a
+klienstől ismételt `servojog` frissítés kell; a mozgás nélküli helyzettartás
+(`SERVO_JOG_IDLE_RELEASE_MS`, 3 s) a BLE-s `stop all` és a kapcsolatvesztés hatására
+azonnal megszűnik.
 A `level` statikus mérőpróba USB-ről vagy az aktív monitor mód TCP-konzoljáról érhető el. A
 mozgás egyenként indított, véges impulzusokból áll. A meglévő 1 s pihenőidő továbbra is
 érvényes.
