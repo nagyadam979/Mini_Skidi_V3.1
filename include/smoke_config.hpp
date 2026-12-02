@@ -84,15 +84,15 @@ constexpr uint8_t SERVO_RESOLUTION_BITS = 14;
 constexpr uint16_t SERVO_SIGNAL_DURATION_MS = 1000;
 constexpr uint16_t SERVO_REST_MS = 1000;
 constexpr uint16_t SERVO_RAMP_MS = 500;
-// Per-servo calibration: software 0..180 degrees maps to 500..2500 us, the full-travel range of common 180-degree hobby servos.
+// Per-servo calibration: software 0..180 degrees maps to the existing pulse endpoints.
 constexpr uint8_t BUCKET_MIN_ANGLE = 0;
 constexpr uint8_t BUCKET_MAX_ANGLE = 180;
-constexpr uint16_t BUCKET_MIN_PULSE_US = 500;
-constexpr uint16_t BUCKET_MAX_PULSE_US = 2500;
+constexpr uint16_t BUCKET_MIN_PULSE_US = 1000;
+constexpr uint16_t BUCKET_MAX_PULSE_US = 2000;
 constexpr uint8_t FORK_MIN_ANGLE = 0;
 constexpr uint8_t FORK_MAX_ANGLE = 180;
-constexpr uint16_t FORK_MIN_PULSE_US = 500;
-constexpr uint16_t FORK_MAX_PULSE_US = 2500;
+constexpr uint16_t FORK_MIN_PULSE_US = 1000;
+constexpr uint16_t FORK_MAX_PULSE_US = 2000;
 
 static_assert(BUCKET_MIN_ANGLE < BUCKET_MAX_ANGLE && BUCKET_MAX_ANGLE <= 180);
 static_assert(FORK_MIN_ANGLE < FORK_MAX_ANGLE && FORK_MAX_ANGLE <= 180);
