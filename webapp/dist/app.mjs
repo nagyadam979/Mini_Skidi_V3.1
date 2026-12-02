@@ -1,4 +1,4 @@
-import { BleConsole, motorCommand, servoCommand } from "./ble.mjs";
+import { BleConsole, isAuthenticatedStatus, motorCommand, servoCommand } from "./ble.mjs";
 
 const byId = (id) => document.getElementById(id);
 const connectButton = byId("connect");
@@ -35,6 +35,10 @@ function setFeedback(message) {
   feedback.textContent = message;
 }
 
+function showStatus(line) {
+  setFeedback(line.includes("fault=ACTIVE") ? "Az ESP motorhibát jelez. Nézd meg a firmware válaszát." : "Az ESP állapotválasza megérkezett.");
+}
+
 function clearPending() {
   clearTimeout(pending?.timer);
   pending = undefined;
@@ -56,13 +60,10 @@ function receiveLine(line) {
   if (lines.length > 60) lines.shift();
   log.textContent = lines.join("\n");
 
-  if (line.startsWith("STATUS ") && line.includes(" BLE=authenticated,")) {
-    if (phase === "connecting" || pending?.kind === "status") {
-      phase = "ready";
-      clearPending();
-      render();
-      setFeedback(line.includes("fault=ACTIVE") ? "Az ESP motorhibát jelez. Nézd meg a firmware válaszát." : "Az ESP állapotválasza megérkezett.");
-    }
+  if (pending?.kind === "status" && isAuthenticatedStatus(line)) {
+    clearPending();
+    render();
+    showStatus(line);
   } else if (pending?.kind === "stop" && line.startsWith("STOP all ")) {
     clearPending();
     render();
@@ -91,20 +92,28 @@ connectButton.addEventListener("click", async () => {
   log.textContent = "Még nincs válasz.";
   setFeedback("Válaszd a Mini Skidi V3.1 eszközt. Ha az Android kéri, add meg a párosítási kódot.");
   const attempt = new BleConsole(receiveLine, () => {
-    if (session === attempt) disconnected("A Bluetooth-kapcsolat megszakadt. Új kapcsolódás szükséges.");
+    if (session !== attempt) return;
+    disconnected(phase === "connecting" ?
+      "A kapcsolat párosítás közben megszakadt. Új kapcsolódáskor az ESP aktuális, hatjegyű kódját add meg. USB-parancs: ble passkey." :
+      "A Bluetooth-kapcsolat megszakadt. Új kapcsolódás szükséges.");
   });
   session = attempt;
   try {
     await attempt.connect(navigator.bluetooth);
-    await attempt.send("status");
-    if (session === attempt && phase === "connecting") {
-      pending = { timer: setTimeout(() => disconnected("Az ESP nem adott hitelesített állapotválaszt. Ellenőrizd a párosítást."), 4500) };
-    }
+    if (session !== attempt) return;
+    setFeedback("Az Android párosítási ablakába az ESP aktuális, hatjegyű kódját írd be. USB-parancs: ble passkey.");
+    const status = await attempt.authenticate();
+    if (session !== attempt) return;
+    phase = "ready";
+    render();
+    showStatus(status);
   } catch (error) {
     if (session !== attempt) return;
-    const cancelled = error.name === "NotFoundError";
-    disconnected(cancelled ? "Nem lett eszköz kiválasztva. Ellenőrizd, hogy a markoló be van kapcsolva." :
-      "A kapcsolat vagy a párosítás sikertelen. Ellenőrizd a Bluetooth-t és a párosítási kódot.");
+    const messages = {
+      NotFoundError: "Nem lett eszköz kiválasztva. Ellenőrizd, hogy a markoló be van kapcsolva.",
+      TimeoutError: "A párosítás nem fejeződött be. Legyen kéznél a hatjegyű kód, majd kapcsolódj újra.",
+    };
+    disconnected(messages[error.name] ?? "A kapcsolat vagy a párosítás sikertelen. Ellenőrizd a Bluetooth-t és a párosítási kódot.");
   }
 });
 

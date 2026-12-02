@@ -5,6 +5,10 @@ const txId = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 const encoder = new TextEncoder();
 const directions = { left: ["forward", "reverse"], right: ["forward", "reverse"], arm: ["up", "down"] };
 
+export function isAuthenticatedStatus(line) {
+  return /^STATUS fault=(clear|ACTIVE), BLE=authenticated,/.test(line);
+}
+
 export function motorCommand(motor, direction) {
   if (!Object.hasOwn(directions, motor) || !directions[motor].includes(direction)) {
     throw new Error("Érvénytelen motor vagy irány.");
@@ -27,6 +31,7 @@ export class BleConsole {
   #partial = "";
   #activeWrite;
   #stopWrite;
+  #authentication;
   #didDisconnect;
   #onLine;
 
@@ -39,7 +44,11 @@ export class BleConsole {
     // The firmware sends a newline stream, split at arbitrary ATT boundaries.
     const lines = (this.#partial + this.#decoder.decode(event.target.value, { stream: true })).split("\n");
     this.#partial = lines.pop().slice(-4096);
-    for (const line of lines) this.#onLine(line.trimEnd());
+    for (const chunk of lines) {
+      const line = chunk.trimEnd();
+      if (isAuthenticatedStatus(line)) this.#authentication?.confirm(line);
+      this.#onLine(line);
+    }
   };
 
   #disconnected = () => {
@@ -63,10 +72,50 @@ export class BleConsole {
     this.#rx = rx;
   }
 
+  authenticate({ retryMs = 800, timeoutMs = 30000 } = {}) {
+    if (!this.#rx || this.#authentication) throw new Error("A párosítás nem indítható.");
+    return new Promise((resolve, reject) => {
+      let retry;
+      let status;
+      const finish = (error) => {
+        clearTimeout(deadline);
+        clearTimeout(retry);
+        this.#authentication = undefined;
+        if (error) reject(error);
+        else resolve(status);
+      };
+      const attempt = {
+        confirm: (line) => {
+          status = line;
+          if (!this.#activeWrite) finish();
+        },
+        cancel: () => finish(new Error("A Bluetooth-kapcsolat megszakadt.")),
+      };
+      const probe = async () => {
+        try {
+          // RX requires an authenticated bond. Android may still be showing
+          // the passkey prompt when a status write first reaches the firmware.
+          await this.send("status");
+        } catch {
+          // Only the read-only status command is retried on this connection.
+        }
+        if (this.#authentication !== attempt) return;
+        if (status) finish();
+        else retry = setTimeout(probe, retryMs);
+      };
+      const deadline = setTimeout(() => {
+        finish(new DOMException("Az ESP nem adott hitelesített állapotválaszt.", "TimeoutError"));
+      }, timeoutMs);
+      this.#authentication = attempt;
+      void probe();
+    });
+  }
+
   disconnect() {
     const device = this.#device;
     this.#device = undefined;
     this.#rx = undefined;
+    this.#authentication?.cancel();
     this.#tx?.removeEventListener("characteristicvaluechanged", this.#receive);
     this.#tx = undefined;
     this.#partial = "";

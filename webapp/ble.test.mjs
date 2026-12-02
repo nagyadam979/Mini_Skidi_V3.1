@@ -79,6 +79,41 @@ test("notifications assemble split CRLF lines and drop incomplete data on discon
   await assert.rejects(connection.send("status"), /Nincs Bluetooth/);
 });
 
+test("pairing retries only status after a rejected write and requires authenticated firmware status", async () => {
+  const { connection, tx, writes } = await connectedConsole(() => {
+    if (writes.length === 1) return Promise.reject(new Error("Insufficient authentication"));
+    if (writes.length === 2) notify(tx, "STATUS fault=clear, BLE=pairing, interval_us=30000\n");
+    if (writes.length === 3) notify(tx, "STATUS fault=clear, BLE=authenticated, interval_us=30000\n");
+    return Promise.resolve();
+  });
+  const status = await connection.authenticate({ retryMs: 1, timeoutMs: 250 });
+  assert.equal(status, "STATUS fault=clear, BLE=authenticated, interval_us=30000");
+  assert.deepEqual(writes, ["status", "status", "status"]);
+});
+
+test("actual disconnection cancels a pairing probe and never writes to the disconnected client", async () => {
+  let releaseProbe;
+  const { connection, device, writes } = await connectedConsole(() =>
+    new Promise((resolve) => { releaseProbe = resolve; }));
+  const auth = connection.authenticate({ retryMs: 1, timeoutMs: 250 });
+  device.dispatchEvent(new Event("gattserverdisconnected"));
+  await assert.rejects(auth, /megszakadt/);
+  releaseProbe();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(writes, ["status", "disconnected"]);
+});
+
+test("pairing expires even while the initial protected write is pending", async () => {
+  let releaseProbe;
+  const { connection, writes } = await connectedConsole(() =>
+    new Promise((resolve) => { releaseProbe = resolve; }));
+  await assert.rejects(connection.authenticate({ retryMs: 1, timeoutMs: 10 }), { name: "TimeoutError" });
+  releaseProbe();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(writes, ["status"]);
+  connection.disconnect();
+});
+
 test("STOP gets the next write, and a long motion is written once without splitting", async () => {
   let releaseMotion;
   const { connection, writes } = await connectedConsole(() =>
