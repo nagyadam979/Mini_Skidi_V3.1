@@ -85,6 +85,9 @@ constexpr uint16_t SERVO_SIGNAL_DURATION_MS = 1000;
 constexpr uint16_t SERVO_REST_MS = 1000;
 constexpr uint16_t SERVO_RAMP_MS = 500;
 // Per-servo calibration: software 0..180 degrees maps to the existing pulse endpoints.
+// The *_MIN_ANGLE/*_MAX_ANGLE pairs are the absolute ceilings and also the defaults;
+// `servocal <bucket|fork> min|max` narrows them at run time (stored in flash) and
+// `servocal <bucket|fork> reset` restores these defaults.
 constexpr uint8_t BUCKET_MIN_ANGLE = 0;
 constexpr uint8_t BUCKET_MAX_ANGLE = 180;
 constexpr uint16_t BUCKET_MIN_PULSE_US = 1000;
@@ -107,6 +110,12 @@ constexpr uint16_t SERVO_JOG_HOLD_MS = 500;
 constexpr uint8_t BUCKET_JOG_START_ANGLE = 90;
 constexpr uint8_t FORK_JOG_START_ANGLE = 45;
 
+// `servocal <servo> min|max` stores the current estimated angle pulled inward by this margin
+// (the mechanism stops before the estimate can show it), and refuses a calibrated range
+// narrower than the minimum span.
+constexpr uint8_t SERVO_CAL_MARGIN_DEG = 2;
+constexpr uint8_t SERVO_CAL_MIN_SPAN_DEG = 10;
+
 static_assert(BUCKET_MIN_ANGLE < BUCKET_MAX_ANGLE && BUCKET_MAX_ANGLE <= 180);
 static_assert(FORK_MIN_ANGLE < FORK_MAX_ANGLE && FORK_MAX_ANGLE <= 180);
 static_assert(BUCKET_MIN_PULSE_US > 0 && BUCKET_MIN_PULSE_US < BUCKET_MAX_PULSE_US && BUCKET_MAX_PULSE_US < 1000000U / SERVO_FREQUENCY_HZ);
@@ -115,6 +124,9 @@ static_assert(SERVO_JOG_MAX_DPS > 0 && SERVO_JOG_MAX_DPS <= 1000, "jog rate cap;
 static_assert(SERVO_JOG_HOLD_MS > 100 && SERVO_JOG_HOLD_MS <= 500, "must not exceed ble_console::MotionLimitMs");
 static_assert(BUCKET_JOG_START_ANGLE >= BUCKET_MIN_ANGLE && BUCKET_JOG_START_ANGLE <= BUCKET_MAX_ANGLE);
 static_assert(FORK_JOG_START_ANGLE >= FORK_MIN_ANGLE && FORK_JOG_START_ANGLE <= FORK_MAX_ANGLE);
+static_assert(SERVO_CAL_MARGIN_DEG > 0 && SERVO_CAL_MIN_SPAN_DEG > 2 * SERVO_CAL_MARGIN_DEG);
+static_assert(BUCKET_MAX_ANGLE - BUCKET_MIN_ANGLE >= SERVO_CAL_MIN_SPAN_DEG &&
+              FORK_MAX_ANGLE - FORK_MIN_ANGLE >= SERVO_CAL_MIN_SPAN_DEG);
 static_assert(SERVO_RAMP_MS > 0 && SERVO_RAMP_MS < SERVO_SIGNAL_DURATION_MS && SERVO_SIGNAL_DURATION_MS <= 1000);
 
 static_assert(LEVEL_DEFAULT_DURATION_MS > 0 &&

@@ -90,6 +90,7 @@ servo bucket off
 servo fork 90
 servo fork off
 servojog 50 -20
+servocal bucket min
 stop all
 ```
 
@@ -143,6 +144,78 @@ elfogadott; a `servo` parancs 500 ms-os rámpája helyett ez lassú, folyamatos 
   `servo <név> <szög>` parancs is (foglalt). A `stop all`, `servo <név> off`, DRV8833-fault,
   OTA, monitor-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
   BLE-ről indított jog kapcsolatvesztéskor leáll, az 500 ms-os tartás megegyezik a BLE-korláttal.
+
+### Végállás-kalibráció: `servocal`
+
+```text
+servocal <bucket|fork> min
+servocal <bucket|fork> max
+servocal <bucket|fork> reset
+servocal
+```
+
+**Miért kell?** A szervóknak nincs pozíció-visszajelzésük: a firmware csak egy *becsült*
+szöget integrál (a `status` `last signal=…` értéke), nem méri a tényleges állást. A
+`BUCKET_*`/`FORK_*` szoftveres határ (kanál 0–180°, villa 0–90°) fordítási idejű
+feltételezés. A valódi mechanika a határ előtt megállhat; ilyenkor a szervó a
+rudazat ellen „erőlködik”, és a becslés elszakad a valóságtól. A csúszás, a
+nekifeszülés vagy a kihagyott lépés **nem észlelhető**, a becslés ezért akkor sem javul
+meg, ha a kar nem jut el odáig, ahová a firmware szerint eljutott. A kalibráció csak a
+határt teszi valósághoz közelivé, a pozíciót nem méri.
+
+**Menet (szervónként, a kanálra és a villára külön):**
+
+1. A szervók nem lehetnek foglaltak: nem futhat DC-motor, és nem lehet folyamatban
+   sima `servo <név> <szög>` parancs (ld. az őröket lent).
+2. Indíts lassú jogot a kívánt irányba (`servojog …`, vagy a webalkalmazás joystickje).
+   Az első jognál a becslés a kezdőszögről indul (kanál 90°, villa 45°), a valódi
+   szervó ilyenkor egyszer megugorhat, ezért az indulás utáni helyzettől függetlenül
+   óvatosan kezdj.
+3. Figyeld a mechanikát, és amint a **fizikai végállásnál** megáll (vagy a szervó
+   erőlködni kezd), a jog közben — a szervó még be van kapcsolva — add ki:
+   `servocal bucket min` (az alsó végállásnál) vagy `servocal bucket max` (a felsőnél),
+   villára `fork`-kal. A `servocal` jog közben **megengedett**, ez a szokásos használat.
+4. A firmware az **aktuális becsült szöget** (egész fokra kerekítve) menti, a végálláshoz
+   képest **2°-kal befelé húzva** (`SERVO_CAL_MARGIN_DEG`): `min` = becslés + 2°,
+   `max` = becslés − 2°. Így a szervó a végállástól biztonságos távolságra marad. A
+   becslés azonnal az új tartományba lesz szorítva (legfeljebb a 2°-os ugrás), és ha a
+   jel be van kapcsolva, a szervó át is veszi. Egy elfogadott változtatás pontosan egy
+   sort ír ki, pl. `CAL bucket min=12` vagy `CAL fork max=88`.
+5. Ismételd meg a másik végállásra. A `status` kiírja az érvényes határokat:
+   `  servo limits: bucket 2..178 (calibrated), fork 0..90 (default)`; a `(calibrated)` azt
+   jelenti, hogy az adott szervó határa eltér a fordítási idejű alapértéktől. A paraméter
+   nélküli `servocal` ugyanezt a sort írja ki, és semmit sem változtat.
+6. Ellenőrzés: ezután a `servo <név> <szög>` és a `servojog` is csak a kalibrált tartományt
+   használja; a két határ közé nem eső szög „angle outside this servo's calibrated
+   limits” hibával elutasított.
+
+**Elutasítás (nincs változás, nincs flash-írás):**
+
+* Nincs becslés (a szervó még nem mozgott): `position unknown; move the servo first`.
+  Előbb mozgasd meg (jog vagy `servo`), utána kalibrálj.
+* A kapott határ kívül esne az **abszolút határokon** (kanál 0–180°, villa 0–90°;
+  ezek a `smoke_config.hpp` `*_MIN_ANGLE`/`*_MAX_ANGLE` értékei, és a kalibráció soha
+  nem engedi túllépni őket), vagy `min` ≥ `max`, vagy a két határ közti tartomány
+  **kisebb 10°-nál** (`SERVO_CAL_MIN_SPAN_DEG`).
+* Futó DC-motor, a szervón folyamatban lévő sima `servo <szög>` parancs, OTA,
+  DRV8833-fault, LEDC-hibaretesz vagy monitor-átmenet közben.
+
+**Mentés és visszaállítás:**
+
+* A határok **újraindítás után is megmaradnak**: az ESP32 NVS-ében (Arduino `Preferences`,
+  névtér `skidical`, kulcsok `bucketMin`, `bucketMax`, `forkMin`, `forkMax`, `uint8_t`).
+  A firmware induláskor egyszer tölti be őket, még a szervók használata előtt;
+  az érvénytelen tárolt érték (abszolút tartományon kívüli, `min` ≥ `max`, 10°-nál
+  kisebb tartomány, hiányzó kulcs) helyett az alapérték marad. A flash-ba csak egy
+  elfogadott `min`/`max`/`reset` ír (ritka, kézi művelet); ha az írás sikertelen, a határ
+  az aktuális indításig érvényes, és a sor `(not saved)` megjegyzést kap.
+* `servocal bucket reset` (vagy `fork`): visszaállítja a fordítási idejű alapértékeket
+  és törli a tárolt kulcsokat; kiírás: `CAL bucket reset`. A becslés nem változik, csak a
+  határok tágulnak.
+* A kezdőbecslések (kanál 90°, villa 45°) az első jogkor a mindenkori határok közé
+  szorulnak, ha a kalibrált tartományon kívül esnének.
+* Újrakalibrálás után érdemes ellenőrizni a mechanikát: a kalibrált határ is csak becslés,
+  mert a szervó a kikapcsolt jel alatt elmozdulhat, és a csúszás nem látszik.
 
 PWM: 50 Hz, 14 bit. A core 3.3.8 frekvencia/felbontás alapján külön LEDC-timert
 választ a 20 kHz-es DC-jeltől. Szervónként külön kalibrálható a `BUCKET_*` és `FORK_*`

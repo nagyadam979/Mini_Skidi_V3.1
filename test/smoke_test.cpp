@@ -1,6 +1,7 @@
 #include "platform_stubs.hpp"
 #include "../src/main.cpp"
 #include <iostream>
+#include <regex>
 
 #ifdef MINI_SKIDI_BLE_CONSOLE
 namespace ble_console {
@@ -20,6 +21,16 @@ void pump() {}
 }  // namespace ble_console
 #endif
 
+// Power-cycle stand-in for the servos: fresh objects with the compile-time limits (flash is kept).
+void rebootServos() {
+  bucketServo = InteractiveServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MIN_ANGLE,
+                                 smoke::BUCKET_MAX_ANGLE, smoke::BUCKET_MIN_PULSE_US, smoke::BUCKET_MAX_PULSE_US,
+                                 smoke::BUCKET_JOG_START_ANGLE);
+  forkServo = InteractiveServo("fork", smoke::PIN_FORK_SERVO, smoke::FORK_MIN_ANGLE,
+                               smoke::FORK_MAX_ANGLE, smoke::FORK_MIN_PULSE_US, smoke::FORK_MAX_PULSE_US,
+                               smoke::FORK_JOG_START_ANGLE);
+}
+
 void reset() {
   Diagnostics.stopTransport();
   Diagnostics = diagnostic::Log();
@@ -35,12 +46,10 @@ void reset() {
                                 smoke::PIN_RIGHT_IN2, false, smoke::RIGHT_RAMP_MS);
   armMotor = InteractiveMotor("arm", "up", "down", smoke::PIN_ARM_IN1,
                               smoke::PIN_ARM_IN2, false, smoke::ARM_RAMP_MS);
-  bucketServo = InteractiveServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MIN_ANGLE,
-                                 smoke::BUCKET_MAX_ANGLE, smoke::BUCKET_MIN_PULSE_US, smoke::BUCKET_MAX_PULSE_US,
-                                 smoke::BUCKET_JOG_START_ANGLE);
-  forkServo = InteractiveServo("fork", smoke::PIN_FORK_SERVO, smoke::FORK_MIN_ANGLE,
-                               smoke::FORK_MAX_ANGLE, smoke::FORK_MIN_PULSE_US, smoke::FORK_MAX_PULSE_US,
-                               smoke::FORK_JOG_START_ANGLE);
+  rebootServos();
+  Preferences::store.clear();
+  Preferences::failBegin = Preferences::failPut = false;
+  Preferences::puts = Preferences::removes = 0;
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
   telnetConnected = wifiDisconnectSeen = bleMotionActive = false;
@@ -663,8 +672,233 @@ void servoJogTests() {
   assert(help.find("fork 0..90 deg") != std::string::npos);
 }
 
+// ---- servocal: calibrated end stops from the estimated angle, kept in flash ----
+
+std::string cal(const char* text) {
+  drainOutput();
+  command(text);
+  return drainOutput();
+}
+bool has(const std::string& text, const char* fragment) { return text.find(fragment) != std::string::npos; }
+// The status line parsed by the webapp (format must not change).
+std::string limitsLine() {
+  printStatus();
+  const std::string out = drainOutput();
+  static const std::regex pattern(R"(servo limits: bucket (\d+)\.\.(\d+) \((calibrated|default)\), fork (\d+)\.\.(\d+) \((calibrated|default)\))");
+  std::smatch match;
+  assert(std::regex_search(out, match, pattern));
+  return match.str(0);
+}
+// Plain `servo <name> <deg>` that finishes its ramp, then releases the signal: the estimate is
+// exactly `deg`, the servo is idle and has a position.
+void moveTo(const char* name, int degrees) {
+  clockMs += 1100;
+  command((std::string("servo ") + name + " " + std::to_string(degrees)).c_str());
+  clockMs += 600; serviceSafety();
+  command((std::string("servo ") + name + " off").c_str());
+  stopped();
+}
+unsigned occurrences(const std::string& text, const char* fragment) {
+  unsigned count = 0;
+  for (auto at = text.find(fragment); at != std::string::npos; at = text.find(fragment, at + 1)) ++count;
+  return count;
+}
+
+void servoCalTests() {
+  // Defaults, the status line and `servocal` without arguments (changes and stores nothing).
+  reset();
+  assert(limitsLine() == "servo limits: bucket 0..180 (default), fork 0..90 (default)");
+  command("motor left forward"); // Even with a DC motor running, the read-only form works.
+  std::string out = cal("servocal");
+  assert(has(out, "  servo limits: bucket 0..180 (default), fork 0..90 (default)\n") && occurrences(out, "CAL ") == 0);
+  assert(Preferences::store.empty() && Preferences::puts == 0 && Preferences::removes == 0);
+  command("stop all");
+
+  // min/max take the estimate and pull it inward by 2 degrees; the estimate is clamped.
+  reset(); moveTo("bucket", 100);
+  out = cal("servocal bucket min");
+  assert(out == "CAL bucket min=102\n"); // Exactly one line.
+  assert(bucketServo.minAngle() == 102 && bucketServo.maxAngle() == 180 && bucketServo.isCalibrated());
+  assert(estimateMdeg("bucket") == 102000 && !pinAttached[20]); stopped();
+  assert(limitsLine() == "servo limits: bucket 102..180 (calibrated), fork 0..90 (default)");
+  assert(Preferences::store.size() == 2 && Preferences::store["bucketMin"] == 102 && Preferences::store["bucketMax"] == 180);
+  out = cal("servocal bucket max"); // Estimate 102 would make max 100 < min: crossing.
+  assert(has(out, "Command rejected") && !has(out, "CAL ") && bucketServo.maxAngle() == 180);
+  reset(); moveTo("bucket", 100);
+  assert(cal("servocal bucket max") == "CAL bucket max=98\n" && bucketServo.maxAngle() == 98 && bucketServo.minAngle() == 0);
+  assert(estimateMdeg("bucket") == 98000);
+  // Rounding of the fractional estimate to the nearest degree (jog: 90.6 -> 91, 89.4 -> 89).
+  reset(); jogFor("servojog 1 0", 1000); command("servojog 0 0");
+  assert(cal("servocal bucket min") == "CAL bucket min=93\n");
+  reset(); jogFor("servojog 1 0", 1000); command("servojog 0 0");
+  assert(cal("servocal bucket max") == "CAL bucket max=89\n");
+  reset(); jogFor("servojog -1 0", 1000); command("servojog 0 0");
+  assert(cal("servocal bucket min") == "CAL bucket min=91\n");
+  // Fork: absolute ceiling stays 90 and the span rule applies.
+  reset(); moveTo("fork", 90);
+  assert(cal("servocal fork max") == "CAL fork max=88\n" && forkServo.maxAngle() == 88);
+  assert(limitsLine() == "servo limits: bucket 0..180 (default), fork 0..88 (calibrated)");
+  assert(Preferences::store["forkMax"] == 88 && Preferences::store["forkMin"] == 0);
+
+  // Rejections change neither the limits nor the flash.
+  reset();
+  out = cal("servocal bucket min"); // No estimate yet.
+  assert(has(out, "position unknown; move the servo first") && !bucketServo.isCalibrated());
+  assert(has(cal("servocal fork max"), "position unknown") && !forkServo.isCalibrated());
+  moveTo("fork", 89); // min would be 91, above the absolute maximum 90.
+  out = cal("servocal fork min");
+  assert(has(out, "Command rejected") && !has(out, "CAL ") && !forkServo.isCalibrated());
+  moveTo("bucket", 1); // max would be -1, below the absolute minimum 0.
+  out = cal("servocal bucket max");
+  assert(has(out, "Command rejected") && !has(out, "CAL ") && !bucketServo.isCalibrated());
+  assert(Preferences::store.empty() && Preferences::puts == 0);
+  // Minimum span of 10 degrees against the other limit (boundary: 10 accepted, 9 rejected).
+  reset(); moveTo("bucket", 15);
+  assert(cal("servocal bucket max") == "CAL bucket max=13\n");
+  moveTo("bucket", 2);
+  out = cal("servocal bucket min"); // 4..13 = 9
+  assert(has(out, "Command rejected") && bucketServo.minAngle() == 0 && bucketServo.maxAngle() == 13);
+  moveTo("bucket", 1);
+  assert(cal("servocal bucket min") == "CAL bucket min=3\n"); // 3..13 = 10
+  assert(bucketServo.minAngle() == 3 && bucketServo.maxAngle() == 13);
+  moveTo("bucket", 11);
+  out = cal("servocal bucket min"); // 13..13: crossing/degenerate
+  assert(has(out, "Command rejected") && bucketServo.minAngle() == 3);
+  // Malformed arguments.
+  for (auto bad : {"servocal bucket", "servocal arm min", "servocal bucket mid", "servocal bucket min extra",
+                   "servocal min bucket", "servocal bucket 5", "servocal bucket MIN2"}) {
+    reset(); moveTo("bucket", 90);
+    out = cal(bad);
+    assert(has(out, "Command rejected: use: servocal") && !has(out, "CAL ") && !bucketServo.isCalibrated());
+  }
+
+  // reset restores the compile-time defaults and removes the stored values.
+  reset(); moveTo("bucket", 100); moveTo("fork", 50);
+  command("servocal bucket min"); command("servocal fork max");
+  assert(Preferences::store.size() == 4 && bucketServo.isCalibrated() && forkServo.isCalibrated());
+  assert(cal("servocal bucket reset") == "CAL bucket reset\n");
+  assert(bucketServo.minAngle() == 0 && bucketServo.maxAngle() == 180 && forkServo.maxAngle() == 48);
+  assert(Preferences::store.size() == 2 && Preferences::store.count("bucketMin") == 0 && Preferences::store.count("forkMax") == 1);
+  assert(estimateMdeg("bucket") == 102000); // The estimate stays; only the limits widen.
+  assert(cal("servocal fork reset") == "CAL fork reset\n" && Preferences::store.empty());
+  assert(limitsLine() == "servo limits: bucket 0..180 (default), fork 0..90 (default)");
+  assert(cal("servocal bucket reset") == "CAL bucket reset\n"); // Idempotent, no position needed.
+
+  // Plain `servo <angle>` and servojog use the active limits.
+  reset(); moveTo("bucket", 100); command("servocal bucket min"); // 102..180
+  clockMs += 1100; attachCalls = 0;
+  out = cal("servo bucket 101"); // Between the old (0) and the new (102) limit.
+  assert(has(out, "calibrated limits") && attachCalls == 0); stopped();
+  command("servo bucket 102"); assert(bucketServo.isActive() && attachCalls == 1); command("servo bucket off");
+  reset(); moveTo("bucket", 100); command("servocal bucket max"); // 0..98
+  clockMs += 1100; assert(has(cal("servo bucket 99"), "calibrated limits")); stopped();
+  command("servo bucket 98"); assert(bucketServo.isActive()); command("servo bucket off");
+  reset(); moveTo("bucket", 100); command("servocal bucket min"); // jog can not go below 102
+  clockMs += 100; jogFor("servojog -100 0", 1000);
+  assert(estimateMdeg("bucket") == 102000 && pinDuty[20] == dutyFor(102000));
+  jogFor("servojog 100 0", 100); assert(estimateMdeg("bucket") == 108000);
+  reset(); moveTo("fork", 90); command("servocal fork max"); // 0..88
+  jogFor("servojog 0 100", 1000); assert(estimateMdeg("fork") == 88000 && pinDuty[21] == dutyFor(88000));
+  // First jog engagement clamps the default start estimates into the active limits.
+  reset(); assert(bucketServo.setLimits(100, 170) && forkServo.setLimits(10, 30));
+  command("servojog 10 10");
+  assert(estimateMdeg("bucket") == 100000 && estimateMdeg("fork") == 30000);
+  assert(pinDuty[20] == dutyFor(100000) && pinDuty[21] == dutyFor(30000)); command("stop all");
+  reset(); assert(bucketServo.setLimits(0, 80)); command("servojog 10 0");
+  assert(estimateMdeg("bucket") == 80000);
+
+  // Allowed while the servo is jog-engaged: the estimate is clamped and rewritten at once.
+  reset(); command("servojog 10 0"); // Engaged, estimate 90 (start).
+  out = cal("servocal bucket min");
+  assert(out == "CAL bucket min=92\n" && bucketServo.isJogging() && pinDuty[20] == dutyFor(92000));
+  assert(estimateMdeg("bucket") == 92000);
+  reset(); command("servojog 10 0");
+  out = cal("servocal bucket max");
+  assert(out == "CAL bucket max=88\n" && bucketServo.isJogging() && pinDuty[20] == dutyFor(88000));
+  out = cal("servocal bucket reset");
+  assert(out == "CAL bucket reset\n" && bucketServo.isJogging() && !bucketServo.isCalibrated());
+  command("stop all");
+  // The jog hold time keeps running: calibrating does not extend it.
+  reset(); command("servojog 10 0"); clockMs = 300; command("servocal bucket min"); clockMs = 499; serviceSafety();
+  assert(bucketServo.isJogging()); clockMs = 500; serviceSafety(); stopped();
+  // BLE-originated calibration is accepted like a USB one.
+  reset(); command("servojog 10 0", ConsoleSource::Ble);
+  command("servocal bucket min", ConsoleSource::Ble); assert(bucketServo.minAngle() == 92);
+
+  // Guards: DC motor, plain servo command, OTA, fault, LEDC latch, monitor transition.
+  reset(); moveTo("bucket", 100); command("servocal bucket min");
+  command("motor left forward"); assert(leftMotor.isActive());
+  out = cal("servocal bucket max");
+  assert(has(out, "release active DC motor") && bucketServo.maxAngle() == 180);
+  out = cal("servocal bucket reset");
+  assert(has(out, "release active DC motor") && bucketServo.minAngle() == 102 && Preferences::store.size() == 2);
+  command("stop all");
+  reset(); command("servo bucket 100"); assert(bucketServo.isActive() && !bucketServo.isJogging());
+  out = cal("servocal bucket min");
+  assert(has(out, "servo busy with a servo command") && !bucketServo.isCalibrated());
+  command("servo bucket off"); assert(cal("servocal bucket min") == "CAL bucket min=102\n");
+  reset(); moveTo("bucket", 100); otaInProgress = true;
+  out = cal("servocal bucket min"); assert(has(out, "disabled during OTA") && !bucketServo.isCalibrated());
+  otaInProgress = false;
+  faultPinValue = LOW; out = cal("servocal bucket min");
+  assert(has(out, "DRV8833 fault") && !bucketServo.isCalibrated()); faultPinValue = HIGH; faultObservedThisLoop = false;
+  serviceSafety();
+  ledcFailureLatched = true; out = cal("servocal bucket min");
+  assert(has(out, "LEDC failure latched") && !bucketServo.isCalibrated()); ledcFailureLatched = false;
+  assert(Preferences::store.empty());
+
+  // Persistence across a reboot (stubbed flash); invalid stored values fall back to the defaults.
+  reset(); moveTo("bucket", 100); moveTo("fork", 50);
+  command("servocal bucket min"); command("servocal fork max");
+  assert(Preferences::store["bucketMin"] == 102 && Preferences::store["bucketMax"] == 180);
+  assert(Preferences::store["forkMin"] == 0 && Preferences::store["forkMax"] == 48);
+  rebootServos(); assert(!bucketServo.isCalibrated() && !forkServo.hasPosition());
+  loadServoLimits();
+  assert(bucketServo.minAngle() == 102 && bucketServo.maxAngle() == 180 && forkServo.minAngle() == 0 && forkServo.maxAngle() == 48);
+  assert(limitsLine() == "servo limits: bucket 102..180 (calibrated), fork 0..48 (calibrated)");
+  assert(Preferences::puts == 4); // Loading never writes flash.
+  command("servojog 10 10"); // Start estimates are clamped into the loaded limits.
+  assert(estimateMdeg("bucket") == 102000 && estimateMdeg("fork") == 45000); command("stop all");
+  struct Stored { uint8_t bucketMin, bucketMax, forkMin, forkMax; };
+  for (const Stored bad : {Stored{100, 105, 0, 90},    // bucket span 5
+                           Stored{150, 100, 0, 90},    // bucket min > max
+                           Stored{10, 181, 0, 90},     // bucket max above the absolute ceiling
+                           Stored{0, 180, 0, 91},      // fork max above the absolute ceiling
+                           Stored{0, 180, 50, 50},     // fork min == max
+                           Stored{255, 255, 255, 255}}) {
+    reset();
+    Preferences::store = {{"bucketMin", bad.bucketMin}, {"bucketMax", bad.bucketMax},
+                          {"forkMin", bad.forkMin}, {"forkMax", bad.forkMax}};
+    loadServoLimits();
+    assert(!bucketServo.isCalibrated() && !forkServo.isCalibrated());
+  }
+  reset(); Preferences::store = {{"bucketMin", 20}, {"bucketMax", 160}, {"forkMin", 5}}; // fork incomplete
+  loadServoLimits();
+  assert(bucketServo.minAngle() == 20 && bucketServo.maxAngle() == 160 && !forkServo.isCalibrated());
+  reset(); Preferences::store = {{"bucketMin", 20}, {"bucketMax", 160}};
+  Preferences::failBegin = true; loadServoLimits(); assert(!bucketServo.isCalibrated()); // Flash unavailable.
+  // A flash failure still applies the limit for this session and says so.
+  reset(); moveTo("bucket", 100); Preferences::failPut = true;
+  assert(cal("servocal bucket min") == "CAL bucket min=102 (not saved)\n" && bucketServo.minAngle() == 102);
+  Preferences::failPut = false; Preferences::failBegin = true;
+  assert(cal("servocal bucket reset") == "CAL bucket reset (not saved)\n" && !bucketServo.isCalibrated());
+  // Flash is written only by an accepted min/max/reset.
+  reset(); moveTo("bucket", 100);
+  command("servocal bucket mid"); command("servocal"); command("servocal fork min"); command("servocal bucket min x");
+  command("status"); command("servojog 10 0");
+  assert(Preferences::puts == 0 && Preferences::removes == 0);
+  command("stop all");
+
+  // Help documents the command.
+  reset(); command("help");
+  out = drainOutput();
+  assert(has(out, "servocal bucket|fork min|max|reset") && has(out, "fork 0..90 deg"));
+}
+
 #ifdef MINI_SKIDI_BLE_CONSOLE
 void bleJogTests() {
+  reset(); Preferences::store = {{"bucketMin", 10}, {"bucketMax", 170}};
+  setup(); assert(bucketServo.minAngle() == 10 && bucketServo.maxAngle() == 170 && !forkServo.isCalibrated()); // Boot loads the limits.
   reset(); setup(); loop();
   bleCommand("servojog 50 50");
   assert(bucketServo.isJogging() && forkServo.isJogging() && bleMotionActive);
@@ -673,6 +907,8 @@ void bleJogTests() {
   bleCommand("servojog 50 0"); assert(bucketServo.isJogging());
   ble_console::testInbox.requestStop(); loop(); stopped();
   bleCommand("servojog 50 0"); assert(bucketServo.isJogging());
+  bleCommand("servocal bucket min"); assert(bucketServo.isJogging() && bucketServo.minAngle() >= 92);
+  bleCommand("servocal bucket reset"); assert(!bucketServo.isCalibrated() && Preferences::store.empty());
   // A monitor request stops the jog at once, so the transition does not wait for the hold time.
   bleCommand("monitor on"); assert(monitorRequested && monitorActive && !anyServoActive()); stopped();
 }
@@ -1035,6 +1271,7 @@ int main() {
   watchdog.connect(UINT32_MAX - 100);  // millis() wrap
   assert(!watchdog.expired(limit - 101, false) && watchdog.expired(limit - 100, false));
   servoJogTests();
-  std::cout << "PASS: real firmware parser, ramp/deadlines, servojog rate/hold/limits, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
+  servoCalTests();
+  std::cout << "PASS: real firmware parser, ramp/deadlines, servojog rate/hold/limits, servocal calibration and persistence, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
 #endif
 }

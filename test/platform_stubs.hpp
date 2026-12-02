@@ -7,6 +7,7 @@
 #include <vector>
 #include <utility>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <cstring>
 #include <cerrno>
@@ -195,6 +196,25 @@ struct FakeOTA {
   void handle() { ++handles; }
 };
 inline FakeOTA ArduinoOTA;
+
+// NVS stand-in: `store` is the flash (it survives a simulated reboot), keyed "key" only because
+// the firmware uses a single namespace. failBegin/failPut simulate a flash failure.
+struct Preferences {
+  static inline std::map<std::string, uint8_t> store;
+  static inline bool failBegin = false, failPut = false;
+  static inline unsigned puts = 0, removes = 0;
+  bool begin(const char* name, bool = false) { assert(std::strcmp(name, "skidical") == 0); return !failBegin; }
+  void end() {}
+  uint8_t getUChar(const char* key, uint8_t fallback = 0) {
+    const auto found = store.find(key);
+    return found == store.end() ? fallback : found->second;
+  }
+  size_t putUChar(const char* key, uint8_t value) {
+    if (failPut) return 0;
+    ++puts; store[key] = value; return 1;
+  }
+  bool remove(const char* key) { ++removes; return store.erase(key) != 0; }
+};
 
 constexpr int MSG_DONTWAIT = 1;
 inline int send(int, const void* data, size_t length, int) {

@@ -1,4 +1,4 @@
-import { BleConsole, JogSender, isAuthenticatedStatus, jogRates, motorCommand, parseServoStatus, servoCommand } from "./ble.mjs";
+import { BleConsole, JogSender, isAuthenticatedStatus, jogRates, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand } from "./ble.mjs";
 
 const byId = (id) => document.getElementById(id);
 const connectButton = byId("connect");
@@ -13,6 +13,20 @@ const pad = byId("pad");
 const knob = byId("knob");
 const jogRate = byId("jog-rate");
 const jogAngles = byId("jog-angles");
+const speedSet = byId("speed");
+const speedInputs = [...document.querySelectorAll('input[name="jog-speed"]')];
+const calRadios = [...document.querySelectorAll('input[name="cal-servo"]')];
+const calSelect = byId("cal-select");
+const calNote = byId("cal-note");
+const calAngle = byId("cal-angle");
+const calLimits = byId("cal-limits");
+const calHint = byId("cal-hint");
+const calMin = byId("cal-min");
+const calMax = byId("cal-max");
+const calReset = byId("cal-reset");
+const calButtons = [calMin, calMax, calReset];
+const slowSpeed = 25;
+const resetArmMs = 4000;
 const motionGroups = [byId("motors"), ...servoForms.map((form) => form.querySelector("fieldset"))];
 
 const supported = window.isSecureContext && Boolean(navigator.bluetooth);
@@ -25,6 +39,11 @@ let padPointer;
 let stick = { x: 0, y: 0 };
 let angleRequestBusy = false;
 let angles = { bucket: undefined, fork: undefined };
+let limits = { bucket: undefined, fork: undefined };
+let calServo;
+let savedSpeed;
+let resetArmed = false;
+let resetTimer;
 
 function render() {
   connection.textContent = {
@@ -41,6 +60,7 @@ function render() {
   const padEnabled = padUsable();
   pad.setAttribute("aria-disabled", String(!padEnabled));
   if (!padEnabled && padPointer !== undefined) releasePad();
+  renderCal();
 }
 
 function padUsable() {
@@ -52,7 +72,9 @@ function padBusy() {
 }
 
 function speedPercent() {
-  return Number(document.querySelector('input[name="jog-speed"]:checked')?.value ?? 25);
+  const chosen = Number(document.querySelector('input[name="jog-speed"]:checked')?.value ?? slowSpeed);
+  // While a servo is selected for calibration the pad never exceeds "lassú".
+  return calServo ? Math.min(chosen, slowSpeed) : chosen;
 }
 
 function signed(value) {
@@ -66,12 +88,74 @@ function renderPad() {
   pad.dataset.held = String(padPointer !== undefined);
   const rates = jogRates(x, y, { speedPercent: speedPercent() });
   jogRate.textContent = `Kanál: ${signed(rates.bucket)} % · Villa: ${signed(rates.fork)} %`;
+  renderCal(); // the calibration buttons wait while the stick is held
   return rates;
 }
 
 function renderAngles() {
-  const show = (value) => (typeof value === "number" ? `${Math.round(value)}°` : "ismeretlen");
-  jogAngles.textContent = `Kanál ≈ ${show(angles.bucket)} · Villa ≈ ${show(angles.fork)}`;
+  const show = (servo) => {
+    const value = angles[servo];
+    const limit = limits[servo];
+    return `${typeof value === "number" ? `${Math.round(value)}°` : "ismeretlen"}${limit ? ` [${limit.min}–${limit.max}°]` : ""}`;
+  };
+  jogAngles.textContent = `Kanál ≈ ${show("bucket")} · Villa ≈ ${show("fork")}`;
+  renderCal();
+}
+
+function disarmReset() {
+  clearTimeout(resetTimer);
+  resetTimer = undefined;
+  resetArmed = false;
+}
+
+function calUsable() {
+  return phase === "ready" && Boolean(jog) && Boolean(calServo) && !pending && !padBusy() && !angleRequestBusy &&
+    typeof angles[calServo] === "number";
+}
+
+function renderCal() {
+  const angle = calServo ? angles[calServo] : undefined;
+  const limit = calServo ? limits[calServo] : undefined;
+  const usable = calUsable();
+  if (!usable) disarmReset();
+  calNote.hidden = !calServo;
+  calAngle.textContent = calServo ?
+    `Becsült szög: ${typeof angle === "number" ? `${Math.round(angle)}°` : "ismeretlen"}` :
+    "Válassz szervót a kalibráláshoz.";
+  calLimits.hidden = !calServo;
+  calLimits.textContent = limit ?
+    `Határok: ${limit.min}°–${limit.max}° (${limit.calibrated ? "kalibrált" : "gyári"})` : "Határok: ismeretlen";
+  calHint.hidden = !(phase === "ready" && calServo && typeof angle !== "number");
+  for (const button of calButtons) button.disabled = !usable;
+  for (const radio of calRadios) radio.disabled = phase !== "ready";
+  calSelect.disabled = phase !== "ready";
+  calReset.textContent = resetArmed ? "Biztos?" : "Gyári határok";
+  calReset.dataset.armed = String(resetArmed);
+}
+
+// Selecting a servo caps the pad at the slow speed; deselecting restores the
+// user's own speed choice.
+function setCalServo(servo) {
+  const previous = calServo;
+  calServo = servo || undefined;
+  if (calServo && !previous) {
+    savedSpeed = speedInputs.find((input) => input.checked)?.value;
+    for (const input of speedInputs) input.checked = input.value === String(slowSpeed);
+  } else if (!calServo && previous && savedSpeed !== undefined) {
+    for (const input of speedInputs) input.checked = input.value === savedSpeed;
+    savedSpeed = undefined;
+  }
+  speedSet.disabled = Boolean(calServo);
+  for (const radio of calRadios) radio.checked = radio.value === (calServo ?? "");
+  disarmReset();
+  const rates = renderPad();
+  if (padPointer !== undefined) jog?.set(rates.bucket, rates.fork);
+  renderAngles();
+}
+
+function calibrate(action) {
+  if (!calUsable()) return;
+  send(servoCalCommand(calServo, action), "cal");
 }
 
 // Visual and state reset only, writes nothing.
@@ -111,13 +195,21 @@ function requestAngles() {
   const active = session;
   if (phase !== "ready" || !active || !jog || padBusy() || pending || angleRequestBusy) return;
   angleRequestBusy = true;
-  active.send("status").catch(() => {}).finally(() => { angleRequestBusy = false; });
+  renderCal();
+  active.send("status").catch(() => {}).finally(() => { angleRequestBusy = false; renderCal(); });
 }
 
 function receiveServoLine(line) {
   const servo = parseServoStatus(line);
   if (!servo) return;
   angles[servo.servo] = servo.degrees ?? undefined;
+  renderAngles();
+}
+
+function receiveLimitsLine(line) {
+  const parsed = parseServoLimits(line);
+  if (!parsed) return;
+  limits = parsed;
   renderAngles();
 }
 
@@ -134,6 +226,22 @@ function clearPending() {
   pending = undefined;
 }
 
+// The reply (or a timeout) and the completed write must both be in before the
+// one follow-up status goes out, so it never collides with the command write.
+function finishCal(operation, message) {
+  if (pending !== operation) return;
+  operation.replied = true;
+  setFeedback(message);
+  if (operation.written) completeCal(operation);
+}
+
+function completeCal(operation) {
+  if (pending !== operation) return;
+  clearPending();
+  render();
+  requestAngles();
+}
+
 function disconnected(message) {
   const active = session;
   session = undefined;
@@ -141,10 +249,11 @@ function disconnected(message) {
   jog = undefined;
   angleRequestBusy = false;
   angles = { bucket: undefined, fork: undefined };
-  renderAngles();
+  limits = { bucket: undefined, fork: undefined };
+  phase = "idle";
+  setCalServo(undefined);
   centrePad();
   active?.disconnect();
-  phase = "idle";
   clearPending();
   render();
   setFeedback(message);
@@ -156,6 +265,7 @@ function receiveLine(line) {
   if (lines.length > 60) lines.shift();
   log.textContent = lines.join("\n");
   receiveServoLine(line);
+  receiveLimitsLine(line);
 
   if (pending?.kind === "status" && isAuthenticatedStatus(line)) {
     clearPending();
@@ -166,6 +276,8 @@ function receiveLine(line) {
     render();
     setFeedback(line === "STOP all acknowledged" ? "Az ESP visszaigazolta a leállítást." : "Az ESP leállítási hibát jelez. Válaszd le a motortápot.");
     requestAngles();
+  } else if (pending?.kind === "cal") {
+    if (/^(CAL |Command rejected:|ERROR )/.test(line)) finishCal(pending, `ESP: ${line}`);
   } else if (pending?.kind === "motion") {
     if (/^(STOP (left|right|arm): timeout|SERVO (bucket|fork): signal timeout)/.test(line)) {
       clearPending();
@@ -204,7 +316,7 @@ connectButton.addEventListener("click", async () => {
     if (session !== attempt) return;
     angles = { bucket: undefined, fork: undefined };
     renderAngles();
-    jog = new JogSender(attempt, { onSettled: requestAngles });
+    jog = new JogSender(attempt, { onSettled: () => { renderCal(); requestAngles(); } });
     phase = "ready";
     render();
     showStatus(status);
@@ -238,6 +350,7 @@ async function send(command, kind) {
   const requested = {
     status: "Állapot lekérve, várakozás az ESP válaszára…",
     motion: "Próbamozgás kérése…",
+    cal: "Kalibrálás kérése…",
     stop: "STOP kérése…",
   };
   setFeedback(requested[kind]);
@@ -247,6 +360,8 @@ async function send(command, kind) {
     if (pending !== operation) return;
     if (kind === "stop") {
       disconnected("A STOP nem kapott visszaigazolást. A Bluetooth-kapcsolat bontva.");
+    } else if (kind === "cal") {
+      finishCal(operation, "Nem érkezett válasz a kalibrálási parancsra. Az állapot frissítése következik.");
     } else {
       clearPending();
       render();
@@ -256,6 +371,10 @@ async function send(command, kind) {
   try {
     if (kind === "stop") await (jog ? jog.stop() : active.stop());
     else await active.send(command);
+    if (kind === "cal") {
+      operation.written = true;
+      if (operation.replied) completeCal(operation);
+    }
   } catch {
     if (pending !== operation) return;
     if (kind === "stop") {
@@ -291,7 +410,25 @@ pad.addEventListener("contextmenu", (event) => event.preventDefault());
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releasePad(); });
 window.addEventListener("blur", releasePad);
 window.addEventListener("resize", renderPad);
-for (const input of document.querySelectorAll('input[name="jog-speed"]')) {
+for (const radio of calRadios) radio.addEventListener("change", () => { if (radio.checked) setCalServo(radio.value); });
+for (const [button, action] of [[calMin, "min"], [calMax, "max"]]) {
+  button.addEventListener("click", () => {
+    disarmReset();
+    calibrate(action);
+  });
+}
+calReset.addEventListener("click", () => {
+  if (!calUsable()) return;
+  if (!resetArmed) {
+    resetArmed = true;
+    resetTimer = setTimeout(() => { disarmReset(); renderCal(); }, resetArmMs);
+    renderCal();
+    return;
+  }
+  disarmReset();
+  calibrate("reset");
+});
+for (const input of speedInputs) {
   input.addEventListener("change", () => {
     const rates = renderPad();
     if (padPointer !== undefined) jog?.set(rates.bucket, rates.fork);

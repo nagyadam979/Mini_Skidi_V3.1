@@ -162,3 +162,8 @@ footer {
 }
 .speed input:checked + span { color: #201805; background: var(--amber); border-color: var(--amber); }
 .speed input:focus-visible + span { outline: 2px solid #fff4bb; outline-offset: 3px; }
+
+.cal-readout { margin-top: .8rem; }
+.cal-buttons { margin-top: .8rem; }
+.cal-reset { display: block; width: 100%; margin-top: .55rem; }
+.cal-reset[data-armed="true"] { color: white; background: #ac332d; border-color: #db635d; }

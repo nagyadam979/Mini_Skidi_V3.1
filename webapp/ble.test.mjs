@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
-import { BleConsole, JogSender, jogRates, motorCommand, parseServoStatus, servoCommand, servoJogCommand } from "./dist/ble.mjs";
+import * as ble from "./dist/ble.mjs";
+import { BleConsole, JogSender, jogRates, motorCommand, parseServoLimits, parseServoStatus, servoCalCommand, servoCommand, servoJogCommand } from "./dist/ble.mjs";
 
 const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -452,4 +453,280 @@ test("JogSender over BleConsole leaves one write in flight and swallows the sing
   await wait(10);
   assert.equal(writes.at(-1), "stop all");
   sender.close();
+});
+
+test("servoCalCommand formats the three actions for both servos and rejects anything else", () => {
+  assert.equal(servoCalCommand("bucket", "min"), "servocal bucket min");
+  assert.equal(servoCalCommand("bucket", "max"), "servocal bucket max");
+  assert.equal(servoCalCommand("fork", "reset"), "servocal fork reset");
+  for (const [servo, action] of [["arm", "min"], ["bucket", "mid"], ["bucket", undefined], [undefined, "min"], ["bucket", "min 5"], ["Fork", "max"]]) {
+    assert.throws(() => servoCalCommand(servo, action), /Érvénytelen/);
+  }
+});
+
+test("servo limits lines parse calibrated and default entries and nothing else", () => {
+  assert.deepEqual(
+    parseServoLimits("  servo limits: bucket 2..178 (calibrated), fork 0..90 (default)"),
+    { bucket: { min: 2, max: 178, calibrated: true }, fork: { min: 0, max: 90, calibrated: false } });
+  assert.deepEqual(
+    parseServoLimits("servo limits: bucket 0..180 (default), fork 14..76 (calibrated)"),
+    { bucket: { min: 0, max: 180, calibrated: false }, fork: { min: 14, max: 76, calibrated: true } });
+  for (const garbage of [
+    "", "servo limits: nonsense", "  servo bucket: signal off, last signal=100.000 deg/1555 us, GPIO20",
+    "servo limits: bucket 2..178 (calibrated)", "servo limits: bucket 2..178 (custom), fork 0..90 (default)",
+    "servo limits: bucket -2..178 (calibrated), fork 0..90 (default)", "CAL bucket min=12",
+  ]) assert.equal(parseServoLimits(garbage), undefined, garbage);
+});
+
+// Runs the real app.mjs against the real ble.mjs in a fake DOM and a fake BLE device.
+const html = await readFile(new URL("./dist/index.html", import.meta.url), "utf8");
+
+async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limits = "  servo limits: bucket 0..180 (default), fork 0..90 (default)", calReply = (command) => `CAL ${command.split(" ").slice(1, 3).join(" ")}` } = {}) {
+  const knownIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+  const element = (id) => {
+    const listeners = {};
+    return {
+      id, listeners, textContent: "", disabled: false, hidden: false, checked: false, value: "", dataset: {}, style: {},
+      clientWidth: 200, offsetWidth: 50,
+      addEventListener(name, callback) { (listeners[name] ??= []).push(callback); },
+      setAttribute(name, value) { this[`attr:${name}`] = value; },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+      setPointerCapture() {},
+      async fire(name, event = {}) { for (const callback of listeners[name] ?? []) await callback({ preventDefault() {}, ...event }); },
+    };
+  };
+  const elements = new Map();
+  const byId = (id) => {
+    assert.ok(knownIds.has(id), `app.mjs uses id "${id}" that index.html lacks`);
+    if (!elements.has(id)) elements.set(id, element(id));
+    return elements.get(id);
+  };
+  const radios = (name, values, checked) => values.map((value) => Object.assign(element(`${name}-${value}`), { value, checked: value === checked }));
+  const speedRadios = radios("jog-speed", ["25", "50", "100"], speed);
+  const calRadios = radios("cal-servo", ["", "bucket", "fork"], "");
+  for (const value of ["", "bucket", "fork"]) assert.ok(html.includes(`name="cal-servo" value="${value}"`));
+  const timers = new Map();
+  let nextTimer = 1;
+  let now = 0;
+  const clock = {
+    setTimeout(callback, ms) { const id = nextTimer++; timers.set(id, { callback, at: now + ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) {
+      now += ms;
+      for (const [id, timer] of [...timers]) if (timer.at <= now && timers.delete(id)) timer.callback();
+    },
+  };
+  const documentListeners = {};
+  const document = {
+    visibilityState: "visible",
+    getElementById: byId,
+    addEventListener(name, callback) { (documentListeners[name] ??= []).push(callback); },
+    querySelectorAll(selector) {
+      if (selector === 'input[name="jog-speed"]') return speedRadios;
+      if (selector === 'input[name="cal-servo"]') return calRadios;
+      return [];
+    },
+    querySelector(selector) {
+      assert.equal(selector, 'input[name="jog-speed"]:checked');
+      return speedRadios.find((radio) => radio.checked);
+    },
+  };
+
+  const writes = [];
+  const state = { angles: { ...angles }, limits, calReply };
+  const tx = new EventTarget();
+  tx.startNotifications = async () => {};
+  const emit = (lines) => setTimeout(() => {
+    tx.value = new DataView(new TextEncoder().encode(lines.map((line) => `${line}\n`).join("")).buffer);
+    tx.dispatchEvent(new Event("characteristicvaluechanged"));
+  }, 0);
+  const statusLines = () => [
+    "STATUS fault=clear, BLE=authenticated, interval_us=30000",
+    ...["bucket", "fork"].map((servo) => (state.angles[servo] === undefined ?
+      `  servo ${servo}: signal off, no signal yet (position unknown), GPIO20` :
+      `  servo ${servo}: signal off, last signal=${state.angles[servo].toFixed(3)} deg/1555 us, GPIO20`)),
+    ...(state.limits ? [state.limits] : []),
+  ];
+  const rx = {
+    async writeValueWithResponse(bytes) {
+      const command = new TextDecoder().decode(bytes);
+      writes.push(command);
+      if (command === "status") emit(statusLines());
+      else if (command.startsWith("servocal ")) { const reply = state.calReply(command); if (reply) emit([reply]); }
+    },
+  };
+  const device = new EventTarget();
+  device.gatt = {
+    connected: false,
+    async connect() { this.connected = true; return this; },
+    async getPrimaryService() { return { async getCharacteristic(id) { return id === rxId ? rx : tx; } }; },
+    disconnect() { this.connected = false; },
+  };
+  const navigator = { bluetooth: { requestDevice: async () => device } };
+  const window = { isSecureContext: true, addEventListener() {} };
+  const source = (await readFile(new URL("./dist/app.mjs", import.meta.url), "utf8")).replace(/^import .* from "\.\/ble\.mjs";$/m, `const { ${Object.keys(ble).join(", ")} } = __ble;`);
+  assert.ok(source.includes("__ble"), "the import line of app.mjs was not recognised");
+  vm.runInNewContext(source, { __ble: ble, document, window, navigator, performance, ...clock });
+
+  const settle = () => wait(25);
+  const app = {
+    writes, state, clock, speedRadios, calRadios, settle,
+    el: byId,
+    text: (id) => byId(id).textContent,
+    async connect() { await byId("connect").fire("click"); await settle(); },
+    async select(servo) {
+      for (const radio of calRadios) radio.checked = radio.value === servo;
+      await calRadios.find((radio) => radio.value === servo).fire("change");
+    },
+    async press(id) { await byId(id).fire("click"); await settle(); },
+    async hold(x, y) { await byId("pad").fire("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100 + x * 75, clientY: 100 - y * 75 }); },
+    async release() { await byId("pad").fire("pointerup", { pointerId: 1 }); await settle(); },
+    async refresh() { await byId("status").fire("click"); await settle(); },
+  };
+  return app;
+}
+
+test("page wiring: calibration buttons stay disabled until connected, a servo is selected and its angle is known", async () => {
+  const app = await loadApp({ angles: { bucket: undefined, fork: 50 } });
+  const buttons = ["cal-min", "cal-max", "cal-reset"];
+  const disabled = () => buttons.map((id) => app.el(id).disabled);
+  assert.deepEqual(disabled(), [true, true, true]);
+  await app.connect();
+  assert.equal(app.text("connection"), "Bluetooth csatlakoztatva");
+  assert.deepEqual(app.writes, ["status", "status"]); // authentication probe, then one angle and limits refresh
+  assert.deepEqual(disabled(), [true, true, true]); // no servo selected yet
+  await app.select("bucket");
+  assert.equal(app.text("cal-angle"), "Becsült szög: ismeretlen");
+  assert.deepEqual(disabled(), [true, true, true]);
+  assert.equal(app.el("cal-hint").hidden, false);
+  assert.ok(html.includes('id="cal-hint" class="hint" hidden>Előbb mozgasd meg a szervót.<'));
+  for (const id of buttons) await app.press(id);
+  assert.deepEqual(app.writes, ["status", "status"]); // clicking while unknown writes nothing
+  await app.select("fork");
+  assert.deepEqual(disabled(), [false, false, false]);
+  assert.equal(app.el("cal-hint").hidden, true);
+  assert.equal(app.text("cal-angle"), "Becsült szög: 50°");
+  assert.equal(app.text("cal-limits"), "Határok: 0°–90° (gyári)");
+});
+
+test("page wiring: the main readout shows estimated angles with their limits", async () => {
+  const app = await loadApp({ limits: "  servo limits: bucket 2..178 (calibrated), fork 0..90 (default)" });
+  assert.equal(app.text("jog-angles"), "Kanál ≈ ismeretlen · Villa ≈ ismeretlen");
+  await app.connect();
+  assert.equal(app.text("jog-angles"), "Kanál ≈ 100° [2–178°] · Villa ≈ 50° [0–90°]");
+  await app.select("bucket");
+  assert.equal(app.text("cal-limits"), "Határok: 2°–178° (kalibrált)");
+});
+
+test("page wiring: min and max send exactly one servocal command and then exactly one status", async () => {
+  const app = await loadApp();
+  await app.connect();
+  await app.select("bucket");
+  app.writes.length = 0;
+  app.state.angles.bucket = 12;
+  app.state.limits = "  servo limits: bucket 14..180 (calibrated), fork 0..90 (default)";
+  await app.press("cal-min");
+  assert.deepEqual(app.writes, ["servocal bucket min", "status"]);
+  assert.equal(app.text("feedback"), "ESP: CAL bucket min");
+  assert.equal(app.text("cal-limits"), "Határok: 14°–180° (kalibrált)");
+  assert.equal(app.text("cal-angle"), "Becsült szög: 12°");
+  assert.equal(app.el("cal-min").disabled, false); // pending is over
+  app.writes.length = 0;
+  await app.select("fork");
+  await app.press("cal-max");
+  assert.deepEqual(app.writes, ["servocal fork max", "status"]);
+});
+
+test("page wiring: a rejection is shown as is, still followed by one status, and a missing reply times out into one status", async () => {
+  const app = await loadApp({ calReply: () => "Command rejected: position unknown; move the servo first. Type 'help'." });
+  await app.connect();
+  await app.select("fork");
+  app.writes.length = 0;
+  await app.press("cal-max");
+  assert.deepEqual(app.writes, ["servocal fork max", "status"]);
+  assert.equal(app.text("feedback"), "ESP: Command rejected: position unknown; move the servo first. Type 'help'.");
+
+  const silent = await loadApp({ calReply: () => undefined });
+  await silent.connect();
+  await silent.select("fork");
+  silent.writes.length = 0;
+  await silent.press("cal-min");
+  assert.deepEqual(silent.writes, ["servocal fork min"]);
+  assert.equal(silent.el("cal-min").disabled, true); // still waiting for the reply
+  silent.clock.advance(3500);
+  await silent.settle();
+  assert.deepEqual(silent.writes, ["servocal fork min", "status"]);
+  assert.match(silent.text("feedback"), /Nem érkezett válasz a kalibrálási parancsra/);
+  assert.equal(silent.el("cal-min").disabled, false);
+});
+
+test("page wiring: Gyári határok needs two presses within four seconds", async () => {
+  const app = await loadApp();
+  await app.connect();
+  await app.select("bucket");
+  app.writes.length = 0;
+  assert.equal(app.text("cal-reset"), "Gyári határok");
+  await app.press("cal-reset");
+  assert.deepEqual(app.writes, []);
+  assert.equal(app.text("cal-reset"), "Biztos?");
+  app.clock.advance(4000); // the arming expires
+  assert.equal(app.text("cal-reset"), "Gyári határok");
+  await app.press("cal-reset");
+  assert.deepEqual(app.writes, []);
+  await app.press("cal-reset");
+  assert.deepEqual(app.writes, ["servocal bucket reset", "status"]);
+  assert.equal(app.text("feedback"), "ESP: CAL bucket reset");
+  assert.equal(app.text("cal-reset"), "Gyári határok");
+  // switching the servo or pressing another button disarms
+  app.writes.length = 0;
+  await app.press("cal-reset");
+  assert.equal(app.text("cal-reset"), "Biztos?");
+  await app.select("fork");
+  assert.equal(app.text("cal-reset"), "Gyári határok");
+  await app.press("cal-reset");
+  await app.press("cal-min");
+  assert.deepEqual(app.writes.filter((command) => command.startsWith("servocal")), ["servocal fork min"]);
+  assert.equal(app.text("cal-reset"), "Gyári határok");
+});
+
+test("page wiring: the pad is capped to the slow speed while a servo is selected and the buttons wait for the held pad", async () => {
+  const app = await loadApp({ speed: "100" });
+  await app.connect();
+  await app.hold(0, 1);
+  assert.equal(app.text("jog-rate"), "Kanál: +100 % · Villa: 0 %");
+  await app.release();
+  await app.select("bucket");
+  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "25");
+  assert.equal(app.el("speed").disabled, true);
+  assert.equal(app.el("cal-note").hidden, false);
+  app.writes.length = 0;
+  await app.hold(0, 1);
+  assert.equal(app.text("jog-rate"), "Kanál: +25 % · Villa: 0 %");
+  await wait(10);
+  assert.equal(app.writes[0], "servojog 25 0");
+  assert.equal(app.el("cal-min").disabled, true); // held
+  await app.press("cal-min");
+  assert.ok(!app.writes.some((command) => command.startsWith("servocal")));
+  await app.release();
+  assert.deepEqual(app.writes.slice(-2), ["servojog 0 0", "status"]); // one angle refresh after the pad settles
+  assert.equal(app.el("cal-min").disabled, false);
+  await app.select(""); // back to normal
+  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "100");
+  assert.equal(app.el("speed").disabled, false);
+  assert.equal(app.el("cal-note").hidden, true);
+  await app.hold(0, 1);
+  assert.equal(app.text("jog-rate"), "Kanál: +100 % · Villa: 0 %");
+  await app.release();
+});
+
+test("page wiring: disconnecting clears the calibration state and the limits", async () => {
+  const app = await loadApp({ speed: "50" });
+  await app.connect();
+  await app.select("fork");
+  await app.el("disconnect").fire("click");
+  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "50");
+  assert.deepEqual(["cal-min", "cal-max", "cal-reset"].map((id) => app.el(id).disabled), [true, true, true]);
+  assert.equal(app.text("jog-angles"), "Kanál ≈ ismeretlen · Villa ≈ ismeretlen");
+  assert.equal(app.text("cal-angle"), "Válassz szervót a kalibráláshoz.");
+  assert.equal(app.el("cal-select").disabled, true);
 });

@@ -23,6 +23,13 @@ export function servoCommand(servo, angle) {
   return `servo ${servo} ${angle}`;
 }
 
+export function servoCalCommand(servo, action) {
+  if (!["bucket", "fork"].includes(servo) || !["min", "max", "reset"].includes(action)) {
+    throw new Error("Érvénytelen szervó vagy kalibrálási művelet.");
+  }
+  return `servocal ${servo} ${action}`;
+}
+
 const zeroJog = "servojog 0 0";
 
 export function servoJogCommand(bucket, fork) {
@@ -55,6 +62,16 @@ export function parseServoStatus(line) {
   const angle = /last signal=(-?\d+(?:\.\d+)?) deg/.exec(head[2]);
   const known = angle && !/position unknown/.test(head[2]);
   return { servo: head[1], degrees: known ? Number(angle[1]) : null };
+}
+
+// Parses `  servo limits: bucket 2..178 (calibrated), fork 0..90 (default)`.
+export function parseServoLimits(line) {
+  const match = /^\s*servo limits: bucket (\d+)\.\.(\d+) \((calibrated|default)\), fork (\d+)\.\.(\d+) \((calibrated|default)\)/.exec(line);
+  if (!match) return undefined;
+  return {
+    bucket: { min: Number(match[1]), max: Number(match[2]), calibrated: match[3] === "calibrated" },
+    fork: { min: Number(match[4]), max: Number(match[5]), calibrated: match[6] === "calibrated" },
+  };
 }
 
 // Keeps only the latest jog state and writes it every intervalMs while it is

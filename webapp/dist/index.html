@@ -48,13 +48,33 @@
       </div>
       <p id="jog-rate" class="readout" aria-live="off">Kanál: 0 % · Villa: 0 %</p>
       <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
-      <fieldset class="speed">
+      <fieldset id="speed" class="speed">
         <legend>Sebesség</legend>
         <label><input type="radio" name="jog-speed" value="25" checked><span>lassú</span></label>
         <label><input type="radio" name="jog-speed" value="50"><span>közepes</span></label>
         <label><input type="radio" name="jog-speed" value="100"><span>gyors</span></label>
       </fieldset>
       <p class="hint">Maximális szögsebesség: lassú 15, közepes 30, gyors 60 °/s. A becsült szöget a firmware tartja számon.</p>
+    </section>
+
+    <section class="panel" aria-labelledby="cal">
+      <h2 id="cal">Kalibrálás</h2>
+      <p class="hint">A szervó valódi mechanikai végállásainak rögzítése. Válaszd ki a szervót, majd told a joystickkal lassan a mechanizmust a valódi végállásig. Amint a mechanizmus éppen megáll, és még mielőtt a szervó feszülni kezdene, nyomd meg a megfelelő gombot. A robot a rögzített ponttól 2°-kal beljebb tartja a határt, és újraindítás után is megjegyzi a határokat. A szög csak becslés: a szervónak nincs visszajelzése, a megcsúszás nem érzékelhető.</p>
+      <fieldset id="cal-select" class="speed">
+        <legend>Szervó</legend>
+        <label><input type="radio" name="cal-servo" value="" checked><span>Ki</span></label>
+        <label><input type="radio" name="cal-servo" value="bucket"><span>Kanál</span></label>
+        <label><input type="radio" name="cal-servo" value="fork"><span>Villa</span></label>
+      </fieldset>
+      <p id="cal-note" class="hint" hidden>Kalibrálás közben a joystick sebessége lassúra van korlátozva.</p>
+      <p id="cal-angle" class="readout cal-readout">Válassz szervót a kalibráláshoz.</p>
+      <p id="cal-limits" class="readout" hidden></p>
+      <p id="cal-hint" class="hint" hidden>Előbb mozgasd meg a szervót.</p>
+      <div class="row cal-buttons">
+        <button id="cal-min" type="button" disabled>Alsó végállás = most</button>
+        <button id="cal-max" type="button" disabled>Felső végállás = most</button>
+      </div>
+      <button id="cal-reset" class="cal-reset" type="button" disabled>Gyári határok</button>
     </section>
 
     <section class="panel" aria-labelledby="motion">

@@ -2,6 +2,9 @@
 #include <ArduinoOTA.h>
 #include <NetworkClient.h>
 #include <WiFi.h>
+#if __has_include(<Preferences.h>)  // The host tests supply a stub through platform_stubs.hpp.
+#include <Preferences.h>
+#endif
 #include <driver/gpio.h>
 #include <esp_arduino_version.h>
 #include <lwip/sockets.h>
@@ -384,14 +387,35 @@ class InteractiveMotor {
 
 class InteractiveServo {
  public:
+  // `minAngle`/`maxAngle` are the absolute ceilings and the defaults of the active limits.
   InteractiveServo(const char* name, uint8_t pin, uint8_t minAngle, uint8_t maxAngle,
                    uint16_t minPulseUs, uint16_t maxPulseUs, uint8_t jogStartAngle)
-      : name_(name), pin_(pin), minAngle_(minAngle), maxAngle_(maxAngle),
-        minPulseUs_(minPulseUs), maxPulseUs_(maxPulseUs), jogStartAngle_(jogStartAngle) {}
+      : name_(name), pin_(pin), absMin_(minAngle), absMax_(maxAngle), minAngle_(minAngle),
+        maxAngle_(maxAngle), minPulseUs_(minPulseUs), maxPulseUs_(maxPulseUs),
+        jogStartAngle_(jogStartAngle) {}
 
   void beginSafe() { pinMode(pin_, OUTPUT); digitalWrite(pin_, LOW); }
-  uint8_t minAngle() const { return minAngle_; }
+  const char* name() const { return name_; }
+  uint8_t minAngle() const { return minAngle_; }  // Active (possibly calibrated) limits.
   uint8_t maxAngle() const { return maxAngle_; }
+  bool isCalibrated() const { return minAngle_ != absMin_ || maxAngle_ != absMax_; }
+  bool hasPosition() const { return hasPosition_; }
+  int32_t estimateMdeg() const { return currentAngle_; }
+  void resetLimits() { minAngle_ = absMin_; maxAngle_ = absMax_; }
+  // Applies new limits only inside the absolute range and with the minimum span. The estimate
+  // is clamped into them; an engaged signal is rewritten (failure latches ledcFailureLatched).
+  bool setLimits(int32_t lo, int32_t hi) {
+    if (lo < absMin_ || hi > absMax_ || hi - lo < smoke::SERVO_CAL_MIN_SPAN_DEG) return false;
+    minAngle_ = static_cast<uint8_t>(lo);
+    maxAngle_ = static_cast<uint8_t>(hi);
+    if (hasPosition_) {
+      const int32_t before = currentAngle_;
+      currentAngle_ = clampMdeg(currentAngle_);
+      remainder_ = 0;
+      if (currentAngle_ != before && pwmAttached_) writePosition();
+    }
+    return true;
+  }
   bool isActive() const { return active_; }
   bool isJogging() const { return active_ && jogMode_; }
   bool isReleased() const { return !pwmAttached_; }
@@ -433,7 +457,7 @@ class InteractiveServo {
     if (!active_) {
       if (!attachPwm()) return false;
       pwmAttached_ = active_ = jogMode_ = true;
-      if (!hasPosition_) currentAngle_ = static_cast<int32_t>(jogStartAngle_) * 1000;
+      if (!hasPosition_) currentAngle_ = clampMdeg(static_cast<int32_t>(jogStartAngle_) * 1000);
       remainder_ = 0;
       lastUpdateMs_ = nowMs;
       if (!writePosition()) return false;
@@ -490,6 +514,10 @@ class InteractiveServo {
   }
 
  private:
+  int32_t clampMdeg(int32_t mdeg) const {
+    const int32_t low = static_cast<int32_t>(minAngle_) * 1000, high = static_cast<int32_t>(maxAngle_) * 1000;
+    return mdeg < low ? low : (mdeg > high ? high : mdeg);
+  }
   uint32_t pulseWidthUs() const {
     return minPulseUs_ + static_cast<uint32_t>(currentAngle_) * (maxPulseUs_ - minPulseUs_) / 180000U;
   }
@@ -542,7 +570,7 @@ class InteractiveServo {
   }
 
   const char* name_;
-  uint8_t pin_, minAngle_, maxAngle_;
+  uint8_t pin_, absMin_, absMax_, minAngle_, maxAngle_;
   uint16_t minPulseUs_, maxPulseUs_;
   uint8_t jogStartAngle_;
   static constexpr uint32_t kNoDuty = UINT32_MAX;
@@ -560,6 +588,41 @@ InteractiveServo bucketServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MI
 InteractiveServo forkServo("fork", smoke::PIN_FORK_SERVO, smoke::FORK_MIN_ANGLE,
                             smoke::FORK_MAX_ANGLE, smoke::FORK_MIN_PULSE_US, smoke::FORK_MAX_PULSE_US,
                             smoke::FORK_JOG_START_ANGLE);
+
+// Calibrated servo limits survive reboots: uint8_t keys <servo>Min/<servo>Max in NVS namespace
+// "skidical". Written only by a successful `servocal` min/max/reset.
+Preferences calPrefs;
+
+// Stores (or, with `erase`, removes) the servo's two keys. False if the flash store failed.
+bool persistServoLimits(const InteractiveServo& servo, const bool erase) {
+  char keyMin[16], keyMax[16];
+  std::snprintf(keyMin, sizeof(keyMin), "%sMin", servo.name());
+  std::snprintf(keyMax, sizeof(keyMax), "%sMax", servo.name());
+  if (!calPrefs.begin("skidical", false)) return false;
+  bool ok = true;
+  if (erase) {
+    calPrefs.remove(keyMin);
+    calPrefs.remove(keyMax);
+  } else {
+    ok = calPrefs.putUChar(keyMin, servo.minAngle()) == 1 && calPrefs.putUChar(keyMax, servo.maxAngle()) == 1;
+  }
+  calPrefs.end();
+  return ok;
+}
+
+// Boot-time load. setLimits() validates (absolute range, span); anything else keeps the defaults.
+// 255 is the "key missing" sentinel and is never a valid angle.
+void loadServoLimits() {
+  if (!calPrefs.begin("skidical", false)) return;
+  for (InteractiveServo* servo : {&bucketServo, &forkServo}) {
+    char keyMin[16], keyMax[16];
+    std::snprintf(keyMin, sizeof(keyMin), "%sMin", servo->name());
+    std::snprintf(keyMax, sizeof(keyMax), "%sMax", servo->name());
+    const uint8_t lo = calPrefs.getUChar(keyMin, 255), hi = calPrefs.getUChar(keyMax, 255);
+    if (lo != 255 && hi != 255) servo->setLimits(lo, hi);
+  }
+  calPrefs.end();
+}
 
 InteractiveMotor leftMotor("left", "forward", "reverse", smoke::PIN_LEFT_IN1,
                            smoke::PIN_LEFT_IN2,
@@ -662,10 +725,11 @@ void printHelp() {
   Console.println("  motor right forward|reverse [duty_percent] [duration_ms]");
   Console.println("  motor arm   up|down         [duty_percent duration_ms]");
   Console.println("  servo bucket|fork <angle>|off; stop all also releases servo signals");
-  Console.printf("  Servo limits: bucket %u..%u deg, fork %u..%u deg; 1000 ms signal then 1000 ms rest\n",
+  Console.printf("  Servo limits (default): bucket %u..%u deg, fork %u..%u deg; 1000 ms signal then 1000 ms rest\n",
                  smoke::BUCKET_MIN_ANGLE, smoke::BUCKET_MAX_ANGLE, smoke::FORK_MIN_ANGLE, smoke::FORK_MAX_ANGLE);
   Console.printf("  servojog <bucket> <fork>  -100..100 %% of %u deg/s; hold %u ms then release\n",
                  smoke::SERVO_JOG_MAX_DPS, smoke::SERVO_JOG_HOLD_MS);
+  Console.println("  servocal bucket|fork min|max|reset  set end stop from the estimate (-2 deg margin); no args: show");
   Console.println("  One servo at a time; DC motors and servo signals are mutually exclusive");
   Console.printf("  level <left|right|arm> <direction> [duration_ms]  (static level probe, max %u ms)\n",
                  smoke::LEVEL_MAX_DURATION_MS);
@@ -686,6 +750,12 @@ void printHelp() {
                  smoke::ARM_DEFAULT_DUTY_PERCENT,
                  smoke::ARM_DEFAULT_DURATION_MS,
                  smoke::ARM_MAX_DUTY_PERCENT, smoke::ARM_MAX_DURATION_MS);
+}
+
+void printServoLimits() {
+  Console.printf("  servo limits: bucket %u..%u (%s), fork %u..%u (%s)\n", bucketServo.minAngle(),
+                 bucketServo.maxAngle(), bucketServo.isCalibrated() ? "calibrated" : "default",
+                 forkServo.minAngle(), forkServo.maxAngle(), forkServo.isCalibrated() ? "calibrated" : "default");
 }
 
 void printStatus() {
@@ -730,6 +800,7 @@ void printStatus() {
   armMotor.printState(nowMs);
   bucketServo.printState();
   forkServo.printState();
+  printServoLimits();
   char diagnostics[384]; Diagnostics.summary(diagnostics, sizeof(diagnostics));
   Console.println(diagnostics);
 }
@@ -925,10 +996,13 @@ void handleLevel(char* const* tokens, const size_t tokenCount) {
   if (ledcFailureLatched) stopAll("level start failure");
 }
 
+InteractiveServo* selectServo(const char* name) {
+  return std::strcmp(name, "bucket") == 0 ? &bucketServo : (std::strcmp(name, "fork") == 0 ? &forkServo : nullptr);
+}
+
 void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
   if (tokenCount != 3) { rejectCommand("use: servo bucket|fork <angle>|off"); return; }
-  InteractiveServo* servo = std::strcmp(tokens[1], "bucket") == 0 ? &bucketServo :
-                            (std::strcmp(tokens[1], "fork") == 0 ? &forkServo : nullptr);
+  InteractiveServo* servo = selectServo(tokens[1]);
   if (servo == nullptr) { rejectCommand("unknown servo"); return; }
   if (std::strcmp(tokens[2], "off") == 0) {
     if (servo->stop() && !ledcFailureLatched) Console.printf("SERVO %s: signal off acknowledged\n", tokens[1]);
@@ -948,6 +1022,40 @@ void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
   const uint32_t signalDurationMs = fromBle ? ble_console::MotionLimitMs : smoke::SERVO_SIGNAL_DURATION_MS;
   if (servo->start(static_cast<uint8_t>(angle), millis(), signalDurationMs) && fromBle) bleMotionActive = true;
   if (ledcFailureLatched) stopAll("servo start failure");
+}
+
+// servocal <bucket|fork> min|max|reset: keeps the current estimated angle (pulled inward by
+// SERVO_CAL_MARGIN_DEG) as the servo's end stop. Allowed while the servo is jog-engaged.
+void handleServoCal(char* const* tokens, const size_t tokenCount) {
+  if (tokenCount == 1) { printServoLimits(); return; }
+  InteractiveServo* servo = tokenCount == 3 ? selectServo(tokens[1]) : nullptr;
+  const bool isMin = servo != nullptr && std::strcmp(tokens[2], "min") == 0;
+  const bool isMax = servo != nullptr && std::strcmp(tokens[2], "max") == 0;
+  const bool isReset = servo != nullptr && std::strcmp(tokens[2], "reset") == 0;
+  if (!isMin && !isMax && !isReset) { rejectCommand("use: servocal bucket|fork min|max|reset"); return; }
+  if (!actuatorStartAllowed()) return;
+  if (anyMotorActive()) { rejectCommand("release active DC motor before servocal"); return; }
+  if (servo->isActive() && !servo->isJogging()) {
+    rejectCommand("servo busy with a servo command; release it before servocal");
+    return;
+  }
+  bool saved;
+  if (isReset) {
+    servo->resetLimits();
+    saved = persistServoLimits(*servo, true);
+    Console.printf("CAL %s reset%s\n", servo->name(), saved ? "" : " (not saved)");
+  } else {
+    if (!servo->hasPosition()) { rejectCommand("position unknown; move the servo first"); return; }
+    const int32_t estimate = (servo->estimateMdeg() + 500) / 1000;
+    const int32_t value = estimate + (isMin ? smoke::SERVO_CAL_MARGIN_DEG : -smoke::SERVO_CAL_MARGIN_DEG);
+    if (!(isMin ? servo->setLimits(value, servo->maxAngle()) : servo->setLimits(servo->minAngle(), value))) {
+      rejectCommand("limit outside the absolute range, or span under 10 deg");
+      return;
+    }
+    saved = persistServoLimits(*servo, false);
+    Console.printf("CAL %s %s=%d%s\n", servo->name(), tokens[2], static_cast<int>(value), saved ? "" : " (not saved)");
+  }
+  if (ledcFailureLatched) stopAll("servo calibration failure");
 }
 
 bool parseSignedPercent(const char* token, int& value) {
@@ -1046,6 +1154,10 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
   }
   if (std::strcmp(tokens[0], "servo") == 0) {
     handleServo(tokens, tokenCount, fromBle);
+    return;
+  }
+  if (std::strcmp(tokens[0], "servocal") == 0) {
+    handleServoCal(tokens, tokenCount);
     return;
   }
   if (std::strcmp(tokens[0], "servojog") == 0) {
@@ -1367,6 +1479,7 @@ void setup() {
   armMotor.beginSafe();
   bucketServo.beginSafe();
   forkServo.beginSafe();
+  loadServoLimits();
 
   Serial.begin(smoke::SERIAL_BAUD);
   Serial.setTxTimeoutMs(1);
