@@ -108,14 +108,15 @@ test("a disconnection during a write discards the queued STOP and prevents furth
   assert.deepEqual(writes, ["status", "disconnected"]);
 });
 
-test("the shell caches its scripts and assets on install and serves offline navigation", async () => {
+test("the shell caches the canonical root instead of the redirecting index and serves offline navigation", async () => {
   const scope = "https://mini-skidi.example/app/";
   const handlers = {};
   const cached = new Map();
   const cache = {
     async addAll(requests) {
       for (const request of requests) {
-        const path = new URL(request.url).pathname.replace("/app/", "");
+        assert.notEqual(request.url, scope + "index.html");
+        const path = new URL(request.url).pathname.replace("/app/", "") || "index.html";
         cached.set(request.url, await readFile(new URL(`./dist/${path}`, import.meta.url)));
       }
     },
@@ -132,12 +133,15 @@ test("the shell caches its scripts and assets on install and serves offline navi
   handlers.install({ waitUntil(promise) { installed = promise; } });
   await installed;
   assert.equal(cached.size, 7);
+  assert.ok(cached.has(scope));
   let response;
   const offlineRequest = (url, mode) => handlers.fetch({
     request: { url, mode, method: "GET" },
     respondWith(promise) { response = promise; },
   });
   offlineRequest(scope + "?qr=1", "navigate");
+  assert.match((await response).toString(), /Mini Skidi V3\.1/);
+  offlineRequest(scope + "index.html", "navigate");
   assert.match((await response).toString(), /Mini Skidi V3\.1/);
   offlineRequest(scope + "ble.mjs", "cors");
   assert.match((await response).toString(), /writeValueWithResponse/);

@@ -1,8 +1,8 @@
-const cacheName = "mini-skidi-shell-1";
+const cacheName = "mini-skidi-shell-2";
 const scope = self.registration.scope;
 const index = new URL("index.html", scope).href;
 const urls = new Set([
-  "index.html", "style.css", "app.mjs", "ble.mjs",
+  "./", "style.css", "app.mjs", "ble.mjs",
   "manifest.webmanifest", "icon-192.png", "icon-512.png",
 ].map((path) => new URL(path, scope).href));
 
@@ -24,6 +24,6 @@ self.addEventListener("fetch", (event) => {
   const navigation = event.request.mode === "navigate" && (url.href === scope || url.href === index);
   if (navigation || urls.has(event.request.url)) {
     event.respondWith(caches.open(cacheName).then(async (cache) =>
-      (await cache.match(navigation ? index : event.request)) || fetch(event.request)));
+      (await cache.match(navigation ? scope : event.request)) || fetch(event.request)));
   }
 });
