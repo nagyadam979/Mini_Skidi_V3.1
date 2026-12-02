@@ -54,9 +54,9 @@ function notify(tx, payload) {
 }
 
 test("valid bounded commands use the documented motor and servo syntax", () => {
-  assert.equal(motorCommand("left", "reverse"), "motor left reverse 30 250");
-  assert.equal(motorCommand("right", "forward"), "motor right forward 30 250");
-  assert.equal(motorCommand("arm", "up"), "motor arm up 30 250");
+  assert.equal(motorCommand("left", "reverse"), "motor left reverse 100 250");
+  assert.equal(motorCommand("right", "forward"), "motor right forward 100 250");
+  assert.equal(motorCommand("arm", "up"), "motor arm up 100 250");
   assert.throws(() => motorCommand("arm", "forward"));
   assert.throws(() => motorCommand("toString", "up"));
   assert.equal(servoCommand("bucket", 0), "servo bucket 0");

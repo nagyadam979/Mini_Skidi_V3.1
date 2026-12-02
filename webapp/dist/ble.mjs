@@ -13,7 +13,7 @@ export function motorCommand(motor, direction) {
   if (!Object.hasOwn(directions, motor) || !directions[motor].includes(direction)) {
     throw new Error("Érvénytelen motor vagy irány.");
   }
-  return `motor ${motor} ${direction} 30 250`;
+  return `motor ${motor} ${direction} 100 250`;
 }
 
 export function servoCommand(servo, angle) {
