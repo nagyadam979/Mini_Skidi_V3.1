@@ -515,7 +515,7 @@ test("servo limits lines parse calibrated and default entries and nothing else",
 // Runs the real app.mjs against the real ble.mjs in a fake DOM and a fake BLE device.
 const html = await readFile(new URL("./dist/index.html", import.meta.url), "utf8");
 
-async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limits = "  servo limits: bucket 0..180 (default), fork 0..90 (default)", calReply = (command) => `CAL ${command.split(" ").slice(1, 3).join(" ")}` } = {}) {
+async function loadApp({ angles = { bucket: 100, fork: 50 }, limits = "  servo limits: bucket 0..180 (default), fork 0..90 (default)", calReply = (command) => `CAL ${command.split(" ").slice(1, 3).join(" ")}` } = {}) {
   const knownIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   const element = (id) => {
     const listeners = {};
@@ -536,7 +536,6 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
     return elements.get(id);
   };
   const radios = (name, values, checked) => values.map((value) => Object.assign(element(`${name}-${value}`), { value, checked: value === checked }));
-  const speedRadios = radios("jog-speed", ["25", "50", "100"], speed);
   const calRadios = radios("cal-servo", ["", "bucket", "fork"], "");
   for (const value of ["", "bucket", "fork"]) assert.ok(html.includes(`name="cal-servo" value="${value}"`));
   const timers = new Map();
@@ -556,13 +555,9 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
     getElementById: byId,
     addEventListener(name, callback) { (documentListeners[name] ??= []).push(callback); },
     querySelectorAll(selector) {
-      if (selector === 'input[name="jog-speed"]') return speedRadios;
+      assert.equal(selector === 'input[name="jog-speed"]', false, "there is no speed selector any more");
       if (selector === 'input[name="cal-servo"]') return calRadios;
       return [];
-    },
-    querySelector(selector) {
-      assert.equal(selector, 'input[name="jog-speed"]:checked');
-      return speedRadios.find((radio) => radio.checked);
     },
   };
 
@@ -605,7 +600,7 @@ async function loadApp({ speed = "25", angles = { bucket: 100, fork: 50 }, limit
 
   const settle = () => wait(25);
   const app = {
-    writes, state, clock, speedRadios, document,
+    writes, state, clock, document,
     fireWindow(name) { for (const callback of windowListeners[name] ?? []) callback({}); },
     fireDocument(name) { for (const callback of documentListeners[name] ?? []) callback({}); },
  calRadios, settle,
@@ -738,22 +733,21 @@ test("page wiring: Gyári határok needs two presses within four seconds", async
   assert.equal(app.text("cal-reset"), "Gyári határok");
 });
 
-test("page wiring: the joysticks are capped to the slow speed while a servo is selected and the buttons wait for a held joystick", async () => {
-  const app = await loadApp({ speed: "100" });
+test("page wiring: full deflection is 50 %, the calibration cap is 20 % and the buttons wait for a held joystick", async () => {
+  const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 1);
-  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.text("bucket-value"), "+50 %");
   assert.equal(app.text("fork-value"), "0 %");
   await app.release("bucket");
   await app.select("bucket");
-  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "25");
-  assert.equal(app.el("speed").disabled, true);
   assert.equal(app.el("cal-note").hidden, false);
+  assert.ok(!app.el("cal-note").textContent.match(/lassú|közepes|gyors|Sebesség/));
   app.writes.length = 0;
   await app.hold("bucket", 1);
-  assert.equal(app.text("bucket-value"), "+25 %");
+  assert.equal(app.text("bucket-value"), "+20 %");
   await wait(10);
-  assert.equal(app.writes[0], "servojog 25 0");
+  assert.equal(app.writes[0], "servojog 20 0");
   assert.equal(app.el("cal-min").disabled, true); // held
   await app.press("cal-min");
   assert.ok(!app.writes.some((command) => command.startsWith("servocal")));
@@ -761,34 +755,41 @@ test("page wiring: the joysticks are capped to the slow speed while a servo is s
   assert.deepEqual(app.writes.slice(-2), ["servojog 0 0", "status"]); // one angle refresh after the joysticks settle
   assert.equal(app.el("cal-min").disabled, false);
   await app.select(""); // back to normal
-  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "100");
-  assert.equal(app.el("speed").disabled, false);
   assert.equal(app.el("cal-note").hidden, true);
   await app.hold("fork", 1);
-  assert.equal(app.text("fork-value"), "+100 %");
+  assert.equal(app.text("fork-value"), "+50 %");
   await app.release("fork");
 });
 
+test("there is no speed selector: no element or radio named speed / jog-speed and no speed words in index.html", () => {
+  assert.ok(!/id="speed"/.test(html));
+  assert.ok(!/name="jog-speed"/.test(html));
+  assert.ok(!/name="[^"]*speed[^"]*"/i.test(html));
+  assert.ok(!/<legend>Sebesség<\/legend>/.test(html));
+  assert.ok(!/lassú|közepes|\bgyors\b/.test(html));
+  assert.ok(html.includes("teljes kitérítésnél legfeljebb 30 °/s"));
+});
+
 test("page wiring: the knob position is the amplitude and the percent is linear between the floor and the cap", async () => {
-  const app = await loadApp({ speed: "100" });
+  const app = await loadApp();
   await app.connect();
   assert.equal(app.text("bucket-value"), "0 %");
   await app.hold("bucket", 0.05); // inside the deadzone
   assert.equal(app.text("bucket-value"), "0 %");
   assert.equal(app.knob("bucket"), "translateY(-3.8px)");
-  await app.drag("bucket", 0.081); // just outside the deadzone: the 10 % floor
-  assert.equal(app.text("bucket-value"), "+10 %");
+  await app.drag("bucket", 0.081); // just outside the deadzone: the 8 % floor
+  assert.equal(app.text("bucket-value"), "+8 %");
   await app.drag("bucket", 0.54);
-  assert.equal(app.text("bucket-value"), "+55 %");
+  assert.equal(app.text("bucket-value"), "+29 %");
   assert.equal(app.knob("bucket"), "translateY(-40.5px)");
   await app.drag("bucket", -0.54);
-  assert.equal(app.text("bucket-value"), "-55 %");
+  assert.equal(app.text("bucket-value"), "-29 %");
   assert.equal(app.knob("bucket"), "translateY(40.5px)");
   await app.drag("bucket", 3); // dragging past the end is clamped
-  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.text("bucket-value"), "+50 %");
   assert.equal(app.knob("bucket"), "translateY(-75.0px)");
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 100 0");
+  assert.equal(app.jogWrites().at(-1), "servojog 50 0");
   await app.release("bucket");
   assert.equal(app.knob("bucket"), "translateY(0.0px)");
   assert.equal(app.text("bucket-value"), "0 %");
@@ -796,35 +797,35 @@ test("page wiring: the knob position is the amplitude and the percent is linear 
 });
 
 test("page wiring: two simultaneous pointers drive both servos, releasing one keeps the other, both released sends 0 0 once", async () => {
-  const app = await loadApp({ speed: "100" });
+  const app = await loadApp();
   await app.connect();
   app.writes.length = 0;
-  await app.hold("bucket", 1); // 100
-  await app.hold("fork", -0.54); // -55
-  assert.equal(app.text("bucket-value"), "+100 %");
-  assert.equal(app.text("fork-value"), "-55 %");
+  await app.hold("bucket", 1); // 50
+  await app.hold("fork", -0.54); // -29
+  assert.equal(app.text("bucket-value"), "+50 %");
+  assert.equal(app.text("fork-value"), "-29 %");
   await wait(10);
-  assert.deepEqual(app.jogWrites(), ["servojog 100 0"]); // the second write is paced by the single-in-flight sender
+  assert.deepEqual(app.jogWrites(), ["servojog 50 0"]); // the second write is paced by the single-in-flight sender
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 100 -55");
+  assert.equal(app.jogWrites().at(-1), "servojog 50 -29");
   // Moving the first one does not disturb the second one.
   await app.drag("bucket", 0.54);
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 55 -55");
-  assert.equal(app.text("fork-value"), "-55 %");
+  assert.equal(app.jogWrites().at(-1), "servojog 29 -29");
+  assert.equal(app.text("fork-value"), "-29 %");
   // Releasing the bucket keeps the fork value.
   await app.release("bucket");
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 0 -55");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 -29");
   assert.equal(app.text("bucket-value"), "0 %");
-  assert.equal(app.text("fork-value"), "-55 %");
+  assert.equal(app.text("fork-value"), "-29 %");
   assert.ok(!app.jogWrites().includes("servojog 0 0"));
   // A stale pointer id on the released track does nothing; the fork still moves.
   await app.drag("bucket", 1, 1);
   assert.equal(app.text("bucket-value"), "0 %");
   await app.drag("fork", 1);
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 0 100");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 50");
   // Releasing the last one sends exactly one zero, then nothing.
   await app.release("fork");
   await wait(250);
@@ -833,20 +834,20 @@ test("page wiring: two simultaneous pointers drive both servos, releasing one ke
 });
 
 test("page wiring: each joystick only follows its own pointer", async () => {
-  const app = await loadApp({ speed: "100" });
+  const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 0.54, 7);
   await app.hold("fork", -0.54, 8);
   // Events of the other finger's id on a track are ignored.
   await app.drag("bucket", 1, 8);
   await app.drag("fork", 1, 7);
-  assert.equal(app.text("bucket-value"), "+55 %");
-  assert.equal(app.text("fork-value"), "-55 %");
+  assert.equal(app.text("bucket-value"), "+29 %");
+  assert.equal(app.text("fork-value"), "-29 %");
   await app.release("bucket", 8); // wrong id: nothing is released
-  assert.equal(app.text("bucket-value"), "+55 %");
+  assert.equal(app.text("bucket-value"), "+29 %");
   await app.release("bucket", 7);
   assert.equal(app.text("bucket-value"), "0 %");
-  assert.equal(app.text("fork-value"), "-55 %");
+  assert.equal(app.text("fork-value"), "-29 %");
   await app.release("fork", 8);
 });
 
@@ -874,16 +875,16 @@ test("page wiring: calibration buttons wait while either joystick is held or set
 
 test("page wiring: pointercancel and lost capture release only their own joystick", async () => {
   for (const name of ["pointercancel", "lostpointercapture"]) {
-    const app = await loadApp({ speed: "100" });
+    const app = await loadApp();
     await app.connect();
     await app.hold("bucket", 1);
     await app.hold("fork", 1);
     await wait(10);
     await app.release("bucket", 1, name);
     await wait(120);
-    assert.equal(app.jogWrites().at(-1), "servojog 0 100", name); // the other one stays
+    assert.equal(app.jogWrites().at(-1), "servojog 0 50", name); // the other one stays
     assert.equal(app.text("bucket-value"), "0 %", name);
-    assert.equal(app.text("fork-value"), "+100 %", name);
+    assert.equal(app.text("fork-value"), "+50 %", name);
     await app.release("fork", 2, name);
     await wait(120);
     assert.equal(app.jogWrites().at(-1), "servojog 0 0", name);
@@ -893,7 +894,7 @@ test("page wiring: pointercancel and lost capture release only their own joystic
 
 test("page wiring: a hidden page and window blur release both joysticks at once", async () => {
   for (const how of ["hidden", "blur"]) {
-    const app = await loadApp({ speed: "100" });
+    const app = await loadApp();
     await app.connect();
     await app.hold("bucket", 1);
     await app.hold("fork", -1);
@@ -913,7 +914,7 @@ test("page wiring: a hidden page and window blur release both joysticks at once"
 });
 
 test("page wiring: a disconnect centres both joysticks and writes nothing more", async () => {
-  const app = await loadApp({ speed: "100" });
+  const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 1);
   await app.hold("fork", 1);
@@ -930,7 +931,7 @@ test("page wiring: a disconnect centres both joysticks and writes nothing more",
 });
 
 test("page wiring: STOP centres both joysticks and preempts jog writes", async () => {
-  const app = await loadApp({ speed: "100" });
+  const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 1);
   await app.hold("fork", 1);
@@ -944,27 +945,141 @@ test("page wiring: STOP centres both joysticks and preempts jog writes", async (
   assert.equal(app.jogWrites().length, jogCount);
 });
 
-test("page wiring: changing the speed while a joystick is held re-applies the cap", async () => {
-  const app = await loadApp({ speed: "100" });
+test("page wiring: selecting a servo for calibration while a joystick is held re-applies the lower cap", async () => {
+  const app = await loadApp();
   await app.connect();
   await app.hold("fork", 1);
-  assert.equal(app.text("fork-value"), "+100 %");
-  for (const radio of app.speedRadios) radio.checked = radio.value === "25";
-  await app.speedRadios[0].fire("change");
-  assert.equal(app.text("fork-value"), "+25 %");
+  assert.equal(app.text("fork-value"), "+50 %");
+  await app.select("fork");
+  assert.equal(app.text("fork-value"), "+20 %");
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 0 25");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 20");
   await app.release("fork");
 });
 
 test("page wiring: disconnecting clears the calibration state and the limits", async () => {
-  const app = await loadApp({ speed: "50" });
+  const app = await loadApp();
   await app.connect();
   await app.select("fork");
   await app.el("disconnect").fire("click");
-  assert.equal(app.speedRadios.find((radio) => radio.checked).value, "50");
   assert.deepEqual(["cal-min", "cal-max", "cal-reset"].map((id) => app.el(id).disabled), [true, true, true]);
   assert.equal(app.text("jog-angles"), "Kanál ≈ ismeretlen · Villa ≈ ismeretlen");
   assert.equal(app.text("cal-angle"), "Válassz szervót a kalibráláshoz.");
   assert.equal(app.el("cal-select").disabled, true);
+});
+
+// A fake clock for ble.mjs (JogSender reads setTimeout/clearTimeout/performance.now from the globals at call time).
+function installFakeClock() {
+  const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: performance.now };
+  const timers = new Map();
+  let now = 0;
+  let nextId = 1;
+  globalThis.setTimeout = (callback, ms = 0) => { const id = nextId++; timers.set(id, { callback, at: now + ms }); return id; };
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  performance.now = () => now;
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+  return {
+    get now() { return now; },
+    async advance(ms, step = 5) {
+      for (let elapsed = 0; elapsed < ms; elapsed += step) {
+        now += step;
+        for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
+          if (timer.at <= now && timers.delete(id)) { timer.callback(); await flush(); }
+        }
+        await flush();
+      }
+    },
+    restore() {
+      globalThis.setTimeout = real.setTimeout;
+      globalThis.clearTimeout = real.clearTimeout;
+      performance.now = real.now;
+    },
+  };
+}
+
+test("JogSender keeps resending an unchanged state every ~100 ms for 5 s, even when writes are slow or fail now and then", async () => {
+  const clock = installFakeClock();
+  try {
+    const starts = [];
+    const client = fakeJogClient({ send: async (command, count) => {
+      starts.push(clock.now);
+      if (count % 7 === 0) throw new Error("dropped"); // an occasional failed write must not end the loop
+    } });
+    const sender = new JogSender(client);
+    sender.set(50, 0);
+    await clock.advance(5000);
+    assert.ok(starts.length >= 45 && starts.length <= 52, `sent ${starts.length}`);
+    assert.ok(client.log.every((command) => command === "servojog 50 0"));
+    for (let i = 1; i < starts.length; i += 1) assert.ok(starts[i] - starts[i - 1] <= 110, `gap ${starts[i] - starts[i - 1]} ms at ${starts[i]}`);
+    assert.ok(5000 - starts.at(-1) <= 110);
+    assert.equal(client.state.maxConcurrent, 1);
+    sender.set(0, 0);
+    await clock.advance(300);
+    assert.equal(client.log.at(-1), "servojog 0 0");
+    sender.close();
+  } finally {
+    clock.restore();
+  }
+});
+
+test("page wiring: a joystick held still (no pointermove) keeps sending servojog every ~100 ms for 5 s and other state never releases it", async () => {
+  const app = await loadApp();
+  await app.connect();
+  const clock = installFakeClock();
+  try {
+    app.writes.length = 0;
+    await app.hold("bucket", 1);
+    const second = async (label) => {
+      const before = app.jogWrites().length;
+      await clock.advance(1000);
+      const sent = app.jogWrites().length - before;
+      assert.ok(sent >= 9 && sent <= 11, `${label}: ${sent} writes in one second`);
+    };
+    await second("1 s");
+    // Other controls and a stray status press while held: refused, the stick stays.
+    await app.el("status").fire("click");
+    await app.el("cal-min").fire("click");
+    await app.el("bucket-track").fire("pointerdown", { pointerId: 9, pointerType: "touch", clientX: 36, clientY: 25 }); // a second finger on the held track
+    assert.equal(app.el("bucket-track").dataset.held, "true");
+    assert.equal(app.text("bucket-value"), "+50 %");
+    await second("2 s");
+    await app.hold("fork", -1); // the other stick joins; the first one keeps going
+    await second("3 s");
+    await app.el("fork-track").fire("pointerup", { pointerId: 2 }); // and leaves
+    await second("4 s");
+    await second("5 s");
+    assert.equal(app.el("bucket-track").dataset.held, "true");
+    assert.equal(app.text("bucket-value"), "+50 %");
+    assert.equal(app.jogWrites().at(-1), "servojog 50 0");
+    assert.ok(!app.writes.includes("status") && !app.writes.includes("stop all"));
+    assert.equal(app.jogWrites().filter((command) => command.endsWith(" 0") && command.startsWith("servojog 0")).length, 0);
+    await app.el("bucket-track").fire("pointerup", { pointerId: 1 });
+    await clock.advance(300);
+    assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+  } finally {
+    clock.restore();
+  }
+});
+
+test("page wiring: a press during a pending status is ignored (not half-held); after the reply it holds and keeps sending", async () => {
+  const app = await loadApp();
+  await app.connect();
+  const clock = installFakeClock();
+  try {
+    await app.el("status").fire("click"); // pending until the reply line arrives
+    await app.hold("bucket", 1);
+    assert.equal(app.el("bucket-track").dataset.held, "false");
+    assert.equal(app.text("bucket-value"), "0 %");
+    await clock.advance(50); // the reply arrives and clears the pending state
+    app.writes.length = 0;
+    await app.hold("bucket", 1);
+    await clock.advance(1000);
+    assert.ok(app.jogWrites().length >= 9, `${app.jogWrites().length}`);
+    assert.equal(app.el("bucket-track").dataset.held, "true");
+    await app.el("bucket-track").fire("pointerup", { pointerId: 1 });
+    await clock.advance(300);
+    assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+  } finally {
+    clock.restore();
+  }
 });

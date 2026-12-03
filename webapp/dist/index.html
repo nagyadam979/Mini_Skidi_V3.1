@@ -37,8 +37,8 @@
     </section>
 
     <section class="panel" aria-labelledby="jog">
-      <h2 id="jog">Szervók (lassú joystick)</h2>
-      <p class="hint">Két külön joystick: húzd a gombot felfelé vagy lefelé. Fel: a szög nő, le: csökken. Minél messzebb húzod a középtől, annál gyorsabb a mozgás, középen a szervó megáll. Elengedéskor a gomb visszaugrik középre. Mindkét ujjal egyszerre is használhatod. Az első mozgatáskor, a robot bekapcsolása után a szervó egyszer a kezdőszögre lendülhet.</p>
+      <h2 id="jog">Szervók (joystick)</h2>
+      <p class="hint">Két külön joystick: húzd a gombot felfelé vagy lefelé. Fel: a szög nő, le: csökken. Középen a szervó megáll. Elengedéskor a gomb visszaugrik középre. Mindkét ujjal egyszerre is használhatod. Az első mozgatáskor, a robot bekapcsolása után a szervó egyszer a kezdőszögre lendülhet.</p>
       <div class="sticks" role="group" aria-label="Szervó joystickok">
         <div class="stick">
           <span id="bucket-name" class="stick-name">Kanál</span>
@@ -56,13 +56,7 @@
         </div>
       </div>
       <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
-      <fieldset id="speed" class="speed">
-        <legend>Sebesség</legend>
-        <label><input type="radio" name="jog-speed" value="25" checked><span>lassú</span></label>
-        <label><input type="radio" name="jog-speed" value="50"><span>közepes</span></label>
-        <label><input type="radio" name="jog-speed" value="100"><span>gyors</span></label>
-      </fieldset>
-      <p class="hint">Maximális szögsebesség teljes kitérítésnél: lassú 15, közepes 30, gyors 60 °/s. A becsült szöget a firmware tartja számon.</p>
+      <p class="hint">A sebességet csak a kitérítés nagysága adja: minél messzebb húzod a gombot a középtől, annál gyorsabb a mozgás, teljes kitérítésnél legfeljebb 30 °/s. A becsült szöget a firmware tartja számon.</p>
     </section>
 
     <section class="panel" aria-labelledby="cal">
@@ -74,7 +68,7 @@
         <label><input type="radio" name="cal-servo" value="bucket"><span>Kanál</span></label>
         <label><input type="radio" name="cal-servo" value="fork"><span>Villa</span></label>
       </fieldset>
-      <p id="cal-note" class="hint" hidden>Kalibrálás közben a joystick sebessége lassúra van korlátozva.</p>
+      <p id="cal-note" class="hint" hidden>Kalibrálás közben a joystick sebessége korlátozott: teljes kitérítésnél legfeljebb 12 °/s.</p>
       <p id="cal-angle" class="readout cal-readout">Válassz szervót a kalibráláshoz.</p>
       <p id="cal-limits" class="readout" hidden></p>
       <p id="cal-hint" class="hint" hidden>Előbb mozgasd meg a szervót.</p>

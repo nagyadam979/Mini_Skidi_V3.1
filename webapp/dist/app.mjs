@@ -20,8 +20,6 @@ const sticks = Object.fromEntries(servos.map((servo) => [servo, {
   position: 0,
 }]));
 const jogAngles = byId("jog-angles");
-const speedSet = byId("speed");
-const speedInputs = [...document.querySelectorAll('input[name="jog-speed"]')];
 const calRadios = [...document.querySelectorAll('input[name="cal-servo"]')];
 const calSelect = byId("cal-select");
 const calNote = byId("cal-note");
@@ -32,7 +30,12 @@ const calMin = byId("cal-min");
 const calMax = byId("cal-max");
 const calReset = byId("cal-reset");
 const calButtons = [calMin, calMax, calReset];
-const slowSpeed = 25;
+// The speed is set only by how far a knob is pulled. Percent of the firmware's
+// 60 deg/s maximum: full deflection is 50 % (30 deg/s), just outside the deadzone
+// 8 %. While a servo is selected for calibration full deflection is 20 % (12 deg/s).
+const JOG_CAP_PERCENT = 50;
+const JOG_FLOOR_PERCENT = 8;
+const CAL_CAP_PERCENT = 20;
 const resetArmMs = 4000;
 const motionGroups = [byId("motors"), ...servoForms.map((form) => form.querySelector("fieldset"))];
 
@@ -46,7 +49,6 @@ let angleRequestBusy = false;
 let angles = { bucket: undefined, fork: undefined };
 let limits = { bucket: undefined, fork: undefined };
 let calServo;
-let savedSpeed;
 let resetArmed = false;
 let resetTimer;
 
@@ -80,22 +82,16 @@ function padBusy() {
   return sticksHeld() || Boolean(jog?.active);
 }
 
-function speedPercent() {
-  const chosen = Number(document.querySelector('input[name="jog-speed"]:checked')?.value ?? slowSpeed);
-  // While a servo is selected for calibration the joysticks never exceeds "lassú".
-  return calServo ? Math.min(chosen, slowSpeed) : chosen;
-}
-
 function signed(value) {
   return value > 0 ? `+${value}` : String(value);
 }
 
 // Signed jog rates (percent of the firmware's maximum) of both joysticks.
 function currentRates() {
-  const capPercent = speedPercent();
+  const options = { capPercent: calServo ? CAL_CAP_PERCENT : JOG_CAP_PERCENT, floorPercent: JOG_FLOOR_PERCENT };
   return {
-    bucket: sliderRate(sticks.bucket.position, { capPercent }),
-    fork: sliderRate(sticks.fork.position, { capPercent }),
+    bucket: sliderRate(sticks.bucket.position, options),
+    fork: sliderRate(sticks.fork.position, options),
   };
 }
 
@@ -157,19 +153,9 @@ function renderCal() {
   calReset.dataset.armed = String(resetArmed);
 }
 
-// Selecting a servo caps the joysticks at the slow speed; deselecting restores the
-// user's own speed choice.
+// Selecting a servo lowers the joystick cap to CAL_CAP_PERCENT; deselecting restores it.
 function setCalServo(servo) {
-  const previous = calServo;
   calServo = servo || undefined;
-  if (calServo && !previous) {
-    savedSpeed = speedInputs.find((input) => input.checked)?.value;
-    for (const input of speedInputs) input.checked = input.value === String(slowSpeed);
-  } else if (!calServo && previous && savedSpeed !== undefined) {
-    for (const input of speedInputs) input.checked = input.value === savedSpeed;
-    savedSpeed = undefined;
-  }
-  speedSet.disabled = Boolean(calServo);
   for (const radio of calRadios) radio.checked = radio.value === (calServo ?? "");
   disarmReset();
   const rates = renderSticks();
@@ -462,12 +448,6 @@ calReset.addEventListener("click", () => {
   disarmReset();
   calibrate("reset");
 });
-for (const input of speedInputs) {
-  input.addEventListener("change", () => {
-    const rates = renderSticks();
-    if (sticksHeld()) jog?.set(rates.bucket, rates.fork);
-  });
-}
 
 statusButton.addEventListener("click", () => send("status", "status"));
 stopButton.addEventListener("click", () => send("stop all", "stop"));
