@@ -197,13 +197,21 @@ struct FakeOTA {
 };
 inline FakeOTA ArduinoOTA;
 
-// NVS stand-in: `store` is the flash (it survives a simulated reboot), keyed "key" only because
-// the firmware uses a single namespace. failBegin/failPut simulate a flash failure.
+// NVS stand-in: `store` is the calibration flash (namespace "skidical", uint8_t values) and `blobs` the
+// event log flash (namespace "skidilog": blob and uint32 keys). Both survive a simulated reboot.
+// failBegin/failPut/failBlobPut simulate a flash failure.
 struct Preferences {
   static inline std::map<std::string, uint8_t> store;
-  static inline bool failBegin = false, failPut = false;
-  static inline unsigned puts = 0, removes = 0;
-  bool begin(const char* name, bool = false) { assert(std::strcmp(name, "skidical") == 0); return !failBegin; }
+  static inline std::map<std::string, std::vector<uint8_t>> blobs;
+  static inline bool failBegin = false, failPut = false, failBlobPut = false;
+  static inline unsigned puts = 0, removes = 0, blobPuts = 0, blobRemoves = 0, blobBegins = 0;
+  bool logNamespace = false;
+  bool begin(const char* name, bool = false) {
+    logNamespace = std::strcmp(name, "skidilog") == 0;
+    assert(logNamespace || std::strcmp(name, "skidical") == 0);
+    if (logNamespace) ++blobBegins;
+    return !failBegin;
+  }
   void end() {}
   uint8_t getUChar(const char* key, uint8_t fallback = 0) {
     const auto found = store.find(key);
@@ -213,7 +221,40 @@ struct Preferences {
     if (failPut) return 0;
     ++puts; store[key] = value; return 1;
   }
-  bool remove(const char* key) { ++removes; return store.erase(key) != 0; }
+  size_t putBytes(const char* key, const void* data, size_t length) {
+    assert(logNamespace);
+    if (failBlobPut) return 0;
+    ++blobPuts;
+    blobs[key].assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + length);
+    return length;
+  }
+  size_t getBytesLength(const char* key) {
+    const auto found = blobs.find(key);
+    return found == blobs.end() ? 0 : found->second.size();
+  }
+  size_t getBytes(const char* key, void* buffer, size_t maxLength) {
+    const auto found = blobs.find(key);
+    if (found == blobs.end() || found->second.size() > maxLength) return 0;
+    std::memcpy(buffer, found->second.data(), found->second.size());
+    return found->second.size();
+  }
+  size_t putUInt(const char* key, uint32_t value) {
+    assert(logNamespace);
+    if (failBlobPut) return 0;
+    ++blobPuts;
+    blobs[key].assign(reinterpret_cast<const uint8_t*>(&value), reinterpret_cast<const uint8_t*>(&value) + sizeof(value));
+    return sizeof(value);
+  }
+  uint32_t getUInt(const char* key, uint32_t fallback = 0) {
+    const auto found = blobs.find(key);
+    uint32_t value = fallback;
+    if (found != blobs.end() && found->second.size() == sizeof(value)) std::memcpy(&value, found->second.data(), sizeof(value));
+    return value;
+  }
+  bool remove(const char* key) {
+    if (logNamespace) { ++blobRemoves; return blobs.erase(key) != 0; }
+    ++removes; return store.erase(key) != 0;
+  }
 };
 
 constexpr int MSG_DONTWAIT = 1;

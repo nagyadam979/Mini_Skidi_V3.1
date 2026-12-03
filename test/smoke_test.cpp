@@ -8,10 +8,17 @@ namespace ble_console {
 
 Inbox testInbox;
 bool testEnabled;
+bool testAuthenticated = true;
+uint16_t testInterval = 24, testSupervision = 600;
+int testDisconnectReason = -1;
 
 bool begin() { testEnabled = true; testInbox.beginSession(); return true; }
 uint32_t passkey() { return 123456; }
-Status status() { return {testEnabled, testEnabled, testEnabled, 24, 600, {-1, -1, 0, -1, 0, -1}}; }
+Status status() {
+  return {testEnabled, testEnabled, testEnabled && testAuthenticated, testInterval, testSupervision,
+          {-1, -1, 0, -1, 0, testDisconnectReason}};
+}
+InboxCounters inboxCounters() { return testInbox.counters(); }
 Stop takeStop() { return testInbox.takeStop(); }
 bool takeCommand(Command& command) { return testInbox.take(command, millis(), testEnabled); }
 bool commandAllowed(uint32_t session) { return testEnabled && testInbox.canRun(session); }
@@ -48,8 +55,11 @@ void reset() {
                               smoke::PIN_ARM_IN2, false, smoke::ARM_RAMP_MS);
   rebootServos();
   Preferences::store.clear();
-  Preferences::failBegin = Preferences::failPut = false;
-  Preferences::puts = Preferences::removes = 0;
+  Preferences::blobs.clear();
+  Preferences::failBegin = Preferences::failPut = Preferences::failBlobPut = false;
+  Preferences::puts = Preferences::removes = Preferences::blobPuts = Preferences::blobRemoves = Preferences::blobBegins = 0;
+  eventLog = EventLog();
+  stopCause = evlog::Other; guardReason = evlog::Fault;
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
   telnetConnected = wifiDisconnectSeen = bleMotionActive = false;
@@ -59,6 +69,8 @@ void reset() {
   monitorStopAttemptedAtMs = 0;
   ble_console::testInbox = {};
   ble_console::testEnabled = false;
+  ble_console::testAuthenticated = true;
+  ble_console::testInterval = 24; ble_console::testSupervision = 600; ble_console::testDisconnectReason = -1;
 #endif
   reportedWifiReason = lastWifiDisconnectReason = 0;
   telnetServer.begins = telnetServer.ends = 0;
@@ -1139,6 +1151,500 @@ void servoCalTests() {
   assert(has(out, "servocal bucket|fork min|max|reset") && has(out, "fork 0..90 deg"));
 }
 
+// ---- Event log: the RAM ring, the `log` readout and the quiet-time flash copy.
+std::vector<LogEvent> logEvents() {
+  std::vector<LogEvent> events;
+  for (uint32_t seq = eventLog.total - eventLog.count(); seq != eventLog.total; ++seq) events.push_back(eventLog.at(seq));
+  return events;
+}
+std::vector<LogEvent> logOf(uint8_t code) {
+  std::vector<LogEvent> found;
+  for (const auto& event : logEvents()) if (event.code == code) found.push_back(event);
+  return found;
+}
+// Cause (evlog::Cause) of the last RELEASE of the servo, or -1.
+int releaseCause(uint8_t servoId) {
+  int cause = -1;
+  for (const auto& event : logOf(evlog::Release)) if ((event.tag & 1) == servoId) cause = event.tag >> 1;
+  return cause;
+}
+// Runs a `log...` command to the end like loop() does: one paced pass every 10 ms with a flush between.
+std::string logDump(const char* text, ConsoleSource source = ConsoleSource::Usb) {
+  drainOutput();
+  command(text, source);
+  for (int pass = 0; pass < 4000 && (eventLog.dumping || !Console.idle()); ++pass) {
+    clockMs += 10;
+    serviceLogDump(clockMs);
+    Console.flush();
+  }
+  assert(!eventLog.dumping);
+  return drainOutput();
+}
+std::vector<std::string> outputLines(const std::string& text) {
+  std::vector<std::string> lines;
+  for (size_t at = 0; at < text.size();) {
+    const auto end = text.find('\n', at);
+    lines.push_back(text.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
+  return lines;
+}
+// Power cycle: RAM state is lost, the flash blob stays; BOOT is logged and the previous blob is loaded.
+void rebootLog() {
+  rebootServos();
+  eventLog = EventLog();
+  stopCause = evlog::Other; guardReason = evlog::Fault;
+  eventLog.begin();
+}
+LogHeader blobHeader(const std::vector<uint8_t>& blob) {
+  LogHeader header{};
+  std::memcpy(&header, blob.data(), sizeof(header));
+  return header;
+}
+LogEvent blobEvent(const std::vector<uint8_t>& blob, size_t index) {
+  LogEvent event{};
+  std::memcpy(&event, blob.data() + sizeof(LogHeader) + index * sizeof(LogEvent), sizeof(event));
+  return event;
+}
+
+void eventLogRingTests() {
+  static_assert(EventLog::Ring >= 200 && EventLog::Persist == 192 && sizeof(LogEvent) == 10 && sizeof(LogHeader) == 16, "log sizing");
+  // The ring wraps and keeps the newest events in order.
+  reset();
+  const int ring = EventLog::Ring, extra = 50;
+  for (int i = 0; i < ring + extra; ++i) { clockMs = static_cast<uint32_t>(i); logEvent(evlog::LoopGap, 0, static_cast<int16_t>(i)); }
+  assert(eventLog.total == static_cast<uint32_t>(ring + extra) && eventLog.count() == EventLog::Ring && eventLog.lost() == static_cast<uint32_t>(extra));
+  auto events = logEvents();
+  assert(static_cast<int>(events.size()) == ring && events.front().a == extra && events.back().a == ring + extra - 1);
+  for (size_t i = 1; i < events.size(); ++i) assert(events[i].a == events[i - 1].a + 1 && events[i].ms == events[i - 1].ms + 1);
+  std::string out = logDump("log");
+  assert(has(out, ("LOG header ring=" + std::to_string(ring) + " events=" + std::to_string(ring + extra) + " lost=50 boot=0 saves=0 fails=0\n").c_str()));
+  assert(occurrences(out, "LOOPGAP ") == static_cast<unsigned>(ring));
+  assert(has(out, "LOG     50 ms  LOOPGAP 50 ms\n") && !has(out, "LOOPGAP 49 ms") && has(out, "LOOPGAP 305 ms\n"));
+  assert(!has(out, "truncated") && out.size() > 6 && out.compare(out.size() - 8, 8, "LOG end\n") == 0);
+  const auto lines = outputLines(out);
+  assert(static_cast<int>(lines.size()) == ring + 2);
+  for (const auto& line : lines) assert(line.compare(0, 4, "LOG ") == 0 && line.size() < 80);
+  // Chunking: a slow USB writer (16 bytes per flush) still gets the identical complete dump, nothing truncated.
+  serialSpace = 16;
+  const std::string slow = logDump("log");
+  serialSpace = 128;
+  assert(slow == out);
+
+  // Pacing: no line while the console still holds unsent text or before the line interval has passed.
+  reset(); logEvent(evlog::LoopGap, 0, 7); logEvent(evlog::LoopGap, 0, 8);
+  drainOutput(); command("log"); drainOutput();  // Header only.
+  Console.printf("pending\n");
+  serviceLogDump(500); Console.flush();
+  assert(Serial.output == "pending\n"); Serial.output.clear();
+  serviceLogDump(500); Console.flush();
+  assert(has(Serial.output, "LOOPGAP 7 ms\n") && !has(Serial.output, "LOOPGAP 8 ms")); Serial.output.clear();
+  serviceLogDump(502); Console.flush(); assert(Serial.output.empty());
+  serviceLogDump(503); Console.flush(); assert(has(Serial.output, "LOOPGAP 8 ms\n")); Serial.output.clear();
+  serviceLogDump(506); Console.flush(); assert(Serial.output == "LOG end\n");
+  serviceLogDump(600); Console.flush(); assert(Serial.output == "LOG end\n" && !eventLog.dumping);  // Finished: nothing more.
+  reset(); logEvent(evlog::LoopGap, 0, 1);
+  drainOutput(); command("log", ConsoleSource::Ble); drainOutput();  // BLE notify drains slowly: 8 ms between lines.
+  serviceLogDump(7); Console.flush(); assert(Serial.output.empty());
+  serviceLogDump(8); Console.flush(); assert(has(Serial.output, "LOOPGAP 1 ms\n"));
+
+  // Every event code has a readable line; the wire format of the spec example and corrupt fields.
+  reset(); clockMs = 12345;
+  logEvent(evlog::Jog, evlog::NotBle, 40 * 256, 103);
+  logEvent(evlog::JogRej, evlog::Value, 0, 0);
+  logEvent(evlog::Boot, 1, 2, 6);
+  logEvent(evlog::Engage, 1, 455);
+  logEvent(evlog::Release, 0 | (evlog::Idle << 1), 900);
+  logEvent(evlog::Release, 1 | (evlog::Stop << 1), 450);
+  logEvent(evlog::Release, 0 | (15 << 1), 900);  // Corrupt cause.
+  logEvent(evlog::Summary, 1, 12, 34);
+  logEvent(evlog::Deadman, 0, 50, 500);
+  logEvent(evlog::Limit, 1 | 2, 1800);
+  logEvent(evlog::Limit, 0, 0);
+  logEvent(evlog::Rate0, 0, 905, 900);
+  logEvent(evlog::Link, 3, 24, 600);
+  logEvent(evlog::LinkDown, 0, 19);
+  logEvent(evlog::StopAll, 2, 3);
+  logEvent(evlog::LoopGap, 0, 42);
+  logEvent(evlog::BleDrop, 3, 1, 2);
+  logEvent(evlog::CmdDrop, 1);
+  logEvent(200, 0, 0, 0);  // Unknown code.
+  logEvent(evlog::Jog, 7, -30 * 256 + 251, -1);  // -30 / -5, 65535 ms.
+  out = logDump("log");
+  for (const char* expected : {
+           "LOG  12345 ms  JOGCMD b=40 f=0 gap=103 ms q=255\n", "JOGREJ why=2 b=0 f=0\n", "BOOT boot=2 prev=6\n",
+           "ENGAGE fork est=45.5\n", "RELEASE bucket idle est=90.0\n", "RELEASE fork stopall est=45.0\n", "RELEASE bucket ? est=90.0\n",
+           "DUTY fork writes=12 maxstep=34\n", "DEADMAN bucket held=50% since=500 ms\n", "LIMIT fork max est=180.0\n",
+           "LIMIT bucket min est=0.0\n", "RATE0 bucket est=90.5 since=900 ms\n", "LINK auth=1 itvl=30000 us sup=6000 ms\n",
+           "LINK down reason=19\n", "STOPALL ble active=3\n", "LOOPGAP 42 ms\n", "BLEDROP in=3 refused=1 late=2\n", "CMDDROP\n",
+           "ms  ?\n", "JOGCMD b=-30 f=-5 gap=65535 ms q=7\n"})
+    assert(has(out, expected));
+  // `status` and `help`.
+  command("status"); out = drainOutput(); assert(!has(out, "LOG "));
+  command("help"); out = drainOutput(); assert(has(out, "  log | log prev | log clear | log save  (event log)\n"));
+  command("log foo"); assert(has(drainOutput(), "Command rejected: use: log [prev|clear|save]"));
+  command("log prev extra"); assert(has(drainOutput(), "Command rejected"));
+}
+
+void eventLogJogTests() {
+  // JOGCMD carries both percents and the gap since the previous processed servojog; wrap-safe, saturating.
+  reset(); clockMs = UINT32_MAX - 50; command("servojog 40 0");
+  clockMs = 49; command("servojog -30 -5");
+  clockMs = 49 + 70; command("servojog 0 100");
+  auto jogs = logOf(evlog::Jog);
+  assert(jogs.size() == 3);
+  assert(jogs[0].tag == evlog::NotBle && jogs[0].a == 40 * 256 && static_cast<uint16_t>(jogs[0].b) == 65535);  // First: unknown gap.
+  assert(jogs[1].a == -30 * 256 + 251 && jogs[1].b == 100 && jogs[1].tag == evlog::NotBle);
+  assert((jogs[1].a >> 8) == -30 && static_cast<int8_t>(jogs[1].a & 0xff) == -5);
+  assert(jogs[2].a == 100 && jogs[2].b == 70);
+  clockMs = 49 + 70 + 3000; serviceSafety(); stopped();
+  clockMs += 70000; command("servojog 10 0");
+  jogs = logOf(evlog::Jog);
+  assert(jogs.size() == 4 && static_cast<uint16_t>(jogs[3].b) == 65535);  // 73070 ms saturates.
+  clockMs += 20000; command("servojog 10 0");
+  jogs = logOf(evlog::Jog);
+  assert(jogs.size() == 5 && jogs[4].b == 20000);
+  clockMs += 100; command("servojog 10 0");
+  assert(logOf(evlog::Jog).size() == 5);  // Unchanged percents at a normal gap are not logged (summary only).
+
+  // Rejected servojog commands carry the reason and the parsed percents; nothing is engaged.
+  reset(); command("servojog 1"); command("servojog x 0"); command("servojog 101 0"); command("servojog 5 -101");
+  auto rejects = logOf(evlog::JogRej);
+  assert(rejects.size() == 4 && logOf(evlog::Jog).empty() && !anyServoActive());
+  assert(rejects[0].tag == evlog::Argc && rejects[1].tag == evlog::Value && rejects[2].tag == evlog::Value && rejects[3].tag == evlog::Value);
+  reset(); faultPinValue = LOW; command("servojog 20 -30");
+  rejects = logOf(evlog::JogRej);
+  assert(rejects.size() == 1 && rejects[0].tag == evlog::Fault && rejects[0].a == 20 && rejects[0].b == -30 && logOf(evlog::Jog).empty());
+  reset(); otaInProgress = true; command("servojog 20 30");
+  assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Ota);
+  reset(); ledcFailureLatched = true; command("servojog 20 30");
+  assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Ledc);
+  reset(); wirelessReady = true; WiFi.state = 0; command("servojog 20 30");
+  assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::WiFiLost);
+  reset(); command("motor left forward"); command("servojog 5 6");
+  rejects = logOf(evlog::JogRej);
+  assert(rejects.size() == 1 && rejects[0].tag == evlog::Motor && rejects[0].a == 5 && rejects[0].b == 6);
+  reset(); command("servo bucket 90"); command("servojog 5 6");
+  assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Busy && logOf(evlog::Jog).empty());
+  reset(); failAttach = true; command("servojog 10 0");
+  rejects = logOf(evlog::JogRej);
+  assert(rejects.size() == 1 && rejects[0].tag == evlog::Fail && rejects[0].a == 10 && logOf(evlog::Jog).size() == 1);
+
+  // Engage, deadman, eased stop to rate 0 and the idle release with its duty summary, in order.
+  reset(); command("servojog 50 0");
+  for (clockMs = 1; clockMs <= 4000; ++clockMs) serviceSafety();
+  stopped();
+  auto engage = logOf(evlog::Engage), deadman = logOf(evlog::Deadman), rate0 = logOf(evlog::Rate0);
+  auto release = logOf(evlog::Release), summary = logOf(evlog::Summary);
+  assert(engage.size() == 1 && engage[0].tag == 0 && engage[0].a == 900 && engage[0].ms == 0);
+  assert(deadman.size() == 1 && deadman[0].tag == 0 && deadman[0].a == 50 && deadman[0].b == 500 && deadman[0].ms == 500);
+  assert(rate0.size() == 1 && rate0[0].tag == 0 && rate0[0].b > 500 && rate0[0].ms > deadman[0].ms && rate0[0].ms < 3000);
+  assert(release.size() == 1 && release[0].tag == (0 | (evlog::Idle << 1)) && release[0].ms == 3000 && release[0].a == rate0[0].a);
+  assert(summary.size() == 1 && summary[0].tag == 0 && summary[0].a > 0 && summary[0].b > 0 && summary[0].ms == 3000);
+  assert(logOf(evlog::Limit).empty() && logOf(evlog::JogRej).empty());
+  // The same servo jogged again within the engagement does not repeat the deadman or the release.
+  reset(); command("servojog 50 0"); clockMs = 700; serviceSafety(); clockMs = 800; serviceSafety();
+  assert(logOf(evlog::Deadman).size() == 1 && logOf(evlog::Release).empty());
+
+  // Limit: logged once when the end stop is reached, not on every tick while pushing against it.
+  reset(); jogFor("servojog 100 0", 2500);
+  auto limits = logOf(evlog::Limit);
+  assert(limits.size() == 1 && limits[0].tag == (0 | 2) && limits[0].a == 1800);
+  reset(); jogFor("servojog 0 -100", 2000);
+  limits = logOf(evlog::Limit);
+  assert(limits.size() == 1 && limits[0].tag == 1 && limits[0].a == 0);
+
+  // Release reasons.
+  reset(); command("servojog 50 0"); command("stop all");
+  assert(releaseCause(0) == evlog::Stop && logOf(evlog::Release).size() == 1 && logOf(evlog::Summary).size() == 1);
+  auto stops = logOf(evlog::StopAll);
+  assert(stops.size() == 1 && stops[0].tag == 0 && stops[0].a == 1);
+  command("stop all"); assert(logOf(evlog::Release).size() == 1 && logOf(evlog::StopAll).size() == 2 && logOf(evlog::StopAll)[1].a == 0);
+  reset(); command("servojog 50 50"); command("stop all", ConsoleSource::Tcp);
+  assert(releaseCause(0) == evlog::Stop && releaseCause(1) == evlog::Stop && logOf(evlog::StopAll)[0].tag == 1);
+  reset(); command("servojog 50 0"); command("stop all", ConsoleSource::Ble); assert(logOf(evlog::StopAll)[0].tag == 2);
+  reset(); command("servojog 50 0"); command("servo bucket off");
+  assert(releaseCause(0) == evlog::Off && logOf(evlog::Release).size() == 1);
+  reset(); command("servojog 50 0"); command("motor left forward");
+  assert(releaseCause(0) == evlog::MotorTake && logOf(evlog::Release).size() == 1);
+  reset(); command("servojog 50 50"); faultPinValue = LOW; serviceSafety();
+  assert(releaseCause(0) == evlog::FaultStop && releaseCause(1) == evlog::FaultStop);
+  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); WiFi.state = 0; serviceSafety();
+  assert(releaseCause(0) == evlog::Other);
+  reset(); command("motor left forward"); command("stop all");  // No servo: no RELEASE, flags say motor.
+  assert(logOf(evlog::Release).empty() && logOf(evlog::StopAll).size() == 1 && logOf(evlog::StopAll)[0].a == 2);
+  reset(); command("stop all"); assert(logOf(evlog::StopAll)[0].a == 0 && logOf(evlog::Release).empty());
+  reset(); command("servo fork 45"); command("stop all");  // A plain servo command is not a jog release.
+  assert(logOf(evlog::Release).empty());
+
+  // Loop stalls are logged only while an output is engaged, wrap-safe, and never from idle gaps.
+  reset(); setup(); loop();
+  command("servojog 50 0"); clockMs = 10; loop(); clockMs = 50; loop();
+  auto gaps = logOf(evlog::LoopGap);
+  assert(gaps.size() == 1 && gaps[0].a == 40);
+  command("stop all"); loop(); clockMs += 5000; loop();
+  assert(logOf(evlog::LoopGap).size() == 1);
+  reset(); setup(); clockMs = UINT32_MAX - 10; loop(); loop();  // The first pass may save the log, which restarts the gap clock.
+  command("servojog 50 0"); clockMs = 29;
+  const uint32_t expectedGap = clockMs - eventLog.lastLoopMs;  // Across the 32-bit wrap: about 40 ms, never ~4 billion.
+  assert(expectedGap > 25 && expectedGap < 100); loop();
+  assert(logOf(evlog::LoopGap).size() == 1 && static_cast<uint32_t>(logOf(evlog::LoopGap)[0].a) == expectedGap);
+  // BOOT: reset reason, boot counter and records loaded from the previous boot.
+  reset(); fakeResetReason = ESP_RST_PANIC; setup(); fakeResetReason = ESP_RST_POWERON;
+  auto boot = logOf(evlog::Boot);
+  assert(boot.size() == 1 && boot[0].tag == ESP_RST_PANIC && boot[0].a == 1 && boot[0].b == 0 && eventLog.boot == 1);
+  // The log is silent: servojog/servocal/status output carries no LOG lines and autosave prints nothing.
+  reset(); setup(); loop(); drainOutput();
+  jogFor("servojog 100 0", 700); command("servojog 0 0");
+  for (clockMs += 1; clockMs < 9000; clockMs += 20) loop();
+  assert(Preferences::blobPuts == 1);
+  assert(!has(drainOutput(), "LOG "));
+}
+
+void eventLogPersistTests() {
+  // The flash copy waits for a quiet system and 2000 ms without events, paces itself, and is not rewritten when unchanged.
+  reset(); clockMs = 0; logEvent(evlog::LoopGap, 0, 1);
+  eventLog.service(1999, true); assert(Preferences::blobPuts == 0);
+  eventLog.service(2000, false); assert(Preferences::blobPuts == 0);
+  eventLog.service(2000, true); assert(Preferences::blobPuts == 1 && !eventLog.dirty && eventLog.saves == 1);
+  eventLog.service(9000, true); assert(Preferences::blobPuts == 1);  // Clean: nothing to write.
+  clockMs = 5000; logEvent(evlog::LoopGap, 0, 2);
+  eventLog.service(7000, true); eventLog.service(11999, true); assert(Preferences::blobPuts == 1);  // 10 s between saves.
+  eventLog.service(12000, true); assert(Preferences::blobPuts == 2);
+  const auto& blob = Preferences::blobs["log"];
+  const LogHeader header = blobHeader(blob);
+  assert(blob.size() == sizeof(LogHeader) + 2 * sizeof(LogEvent) && header.magic == evlog::Magic && header.count == 2 && header.total == 2);
+  assert(blobEvent(blob, 0).a == 1 && blobEvent(blob, 1).a == 2 && blobEvent(blob, 1).ms == 5000);
+  assert(Preferences::blobRemoves == 0 && Preferences::store.empty());  // The servocal namespace is untouched.
+
+  // Only the newest 128 records are stored, in order, also when the ring has wrapped.
+  reset();
+  for (int i = 0; i < 300; ++i) { clockMs = static_cast<uint32_t>(i); logEvent(evlog::LoopGap, 0, static_cast<int16_t>(i)); }
+  assert(eventLog.save(1000));
+  const auto& big = Preferences::blobs["log"];
+  assert(big.size() == sizeof(LogHeader) + 192 * sizeof(LogEvent) && blobHeader(big).count == 192 && blobHeader(big).total == 300);
+  for (size_t i = 0; i < 192; ++i) assert(blobEvent(big, i).a == 108 + static_cast<int>(i));
+  reset(); for (int i = 0; i < 192; ++i) logEvent(evlog::LoopGap, 0, static_cast<int16_t>(i));  // Exactly the persist size.
+  assert(eventLog.save(1000) && blobHeader(Preferences::blobs["log"]).count == 192 && blobEvent(Preferences::blobs["log"], 0).a == 0);
+
+  // Never while an output is engaged, even when the last event is older than 2 s; saves right after the release settles.
+  reset(); setup(); loop();
+  command("motor arm up 100 3000");
+  for (clockMs = 20; clockMs < 3000; clockMs += 20) { loop(); assert(anyMotorActive() && Preferences::blobPuts == 0); }
+  assert(clockMs - eventLog.lastEventMs > smoke::SERVO_LOG_SAVE_QUIET_MS && logOf(evlog::LoopGap).empty());
+  for (; clockMs < 3040 && anyMotorActive(); clockMs += 20) loop();
+  loop(); assert(!anyMotorActive() && Preferences::blobPuts == 1);
+  reset(); setup(); loop();
+  command("servojog 50 0");
+  for (clockMs = 20; clockMs <= 2980; clockMs += 20) {
+    loop();
+    assert(bucketServo.isActive() && Preferences::blobPuts == 0);
+  }
+  assert(clockMs - eventLog.lastEventMs > smoke::SERVO_LOG_SAVE_QUIET_MS);  // The quiet condition alone would have saved.
+  clockMs = 3010; loop(); assert(!anyServoActive() && Preferences::blobPuts == 0);  // Released, but the release is a fresh event.
+  clockMs = 5000; loop(); assert(Preferences::blobPuts == 0);
+  clockMs = 5010; loop(); assert(Preferences::blobPuts == 1 && !eventLog.dirty);
+  clockMs = 60000; loop(); assert(Preferences::blobPuts == 1);  // Unchanged: not rewritten.
+  reset(); setup(); loop(); wirelessReady = true; WiFi.state = WL_CONNECTED; otaInProgress = true;
+  clockMs = 6000; loop(); assert(Preferences::blobPuts == 0);  // OTA counts as busy.
+  otaInProgress = false; clockMs = 6100; loop(); assert(Preferences::blobPuts == 1 && logOf(evlog::LoopGap).empty());
+
+  // `log save`: writes when dirty, reports unchanged, refuses while an output is active.
+  reset(); logEvent(evlog::LoopGap, 0, 3);
+  command("log save"); assert(has(drainOutput(), "LOG save: ok\n") && Preferences::blobPuts == 1);
+  command("log save"); assert(has(drainOutput(), "LOG save: unchanged\n") && Preferences::blobPuts == 1);
+  logEvent(evlog::LoopGap, 0, 4);
+  command("log save"); assert(has(drainOutput(), "LOG save: ok\n") && Preferences::blobPuts == 2 && blobHeader(Preferences::blobs["log"]).count == 2);
+  command("servojog 10 0");  // Logs events; the servo is engaged now.
+  command("log save"); assert(has(drainOutput(), "LOG save: refused (output active)\n") && Preferences::blobPuts == 2);
+  command("log clear"); assert(has(drainOutput(), "LOG clear: refused (output active)\n") && Preferences::blobRemoves == 0 && !Preferences::blobs.empty());
+  command("stop all"); drainOutput();
+  Preferences::failBlobPut = true;
+  command("log save"); assert(has(drainOutput(), "LOG save: FAILED\n") && eventLog.dirty && eventLog.saveFails == 1);
+  eventLog.service(clockMs + 5000, true); assert(eventLog.saveFails == 1);  // A failed save is retried only after the pause...
+  eventLog.service(clockMs + 20000, true); assert(eventLog.saveFails == 2);
+  Preferences::failBlobPut = false;
+  Preferences::failBegin = true; command("log save"); assert(has(drainOutput(), "LOG save: FAILED\n")); Preferences::failBegin = false;
+  command("log save"); assert(has(drainOutput(), "LOG save: ok\n"));
+
+  // `log prev` after a simulated reboot; the boot counter and the previous-boot copy survive further saves.
+  reset(); eventLog.begin();
+  for (int i = 0; i < 5; ++i) { clockMs = 100 + i * 7; logEvent(evlog::LoopGap, 0, static_cast<int16_t>(100 + i)); }
+  command("log save"); drainOutput();
+  assert(eventLog.boot == 1 && blobHeader(Preferences::blobs["log"]).boot == 1);
+  rebootLog();
+  assert(eventLog.boot == 2 && eventLog.prevCount == 7 && eventLog.prevBoot == 1 && eventLog.count() == 2);  // PWR + BOOT.
+  auto boot = logOf(evlog::Boot);
+  assert(boot.size() == 1 && boot[0].a == 2 && boot[0].b == 7);
+  std::string prev = logDump("log prev");
+  assert(has(prev, "LOG prev ring=192 events=7 lost=0 boot=1 saves=0 fails=0\n") && has(prev, "BOOT boot=1 prev=0\n") && has(prev, "PWR poweron\n"));
+  for (int i = 0; i < 5; ++i) assert(has(prev, ("LOG " + std::string(i == 0 ? "   100" : (i == 1 ? "   107" : (i == 2 ? "   114" : (i == 3 ? "   121" : "   128")))) + " ms  LOOPGAP " + std::to_string(100 + i) + " ms\n").c_str()));
+  assert(prev.compare(prev.size() - 8, 8, "LOG end\n") == 0 && outputLines(prev).size() == 9);
+  std::string now = logDump("log");
+  assert(has(now, "BOOT boot=2 prev=7\n") && !has(now, "LOOPGAP") && has(now, "events=2 "));
+  assert(eventLog.save(clockMs));  // The new boot's blob replaces the stored one ...
+  assert(blobHeader(Preferences::blobs["log"]).boot == 2 && blobHeader(Preferences::blobs["log"]).count == 2);
+  const std::string again = logDump("log prev");  // ... but the previous boot stays readable until the next reboot.
+  assert(again.substr(again.find('\n')) == prev.substr(prev.find('\n')) && has(again, "boot=1 saves=1 fails=0\n"));  // saves: this boot's.
+  rebootLog(); assert(eventLog.boot == 3 && eventLog.prevCount == 2 && eventLog.prevBoot == 2);
+
+  // `log clear` empties the ring, the previous copy and the stored blob.
+  command("log clear"); assert(has(drainOutput(), "LOG clear: ok\n"));
+  assert(eventLog.total == 0 && eventLog.prevCount == 0 && Preferences::blobs.empty() && Preferences::blobRemoves == 1 && !eventLog.dirty);
+  std::string empty = logDump("log prev");
+  assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 2 && has(empty, "LOG end\n"));
+  empty = logDump("log"); assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 2);
+  eventLog.service(clockMs + 60000, true); assert(Preferences::blobPuts == 0 || Preferences::blobs.empty());  // Clean after clear: no write.
+  command("log clear"); assert(has(drainOutput(), "LOG clear: ok\n") && Preferences::blobs.empty());  // Nothing stored: still ok.
+  rebootLog(); assert(eventLog.prevCount == 0 && eventLog.boot == 1);
+  logEvent(evlog::LoopGap, 0, 9); eventLog.service(clockMs + 100000, true); assert(!Preferences::blobs.empty());
+
+  // A corrupt blob is ignored (no crash, no previous events, boot counter restarts) while a valid one is accepted.
+  reset(); eventLog.begin(); logEvent(evlog::LoopGap, 0, 1); logEvent(evlog::LoopGap, 0, 2);
+  assert(eventLog.save(1));
+  const std::vector<uint8_t> good = Preferences::blobs["log"];
+  assert(good.size() == sizeof(LogHeader) + 4 * sizeof(LogEvent));
+  auto sealed = [](std::vector<uint8_t> copy) {  // Recomputes the checksum so only the intended field is wrong.
+    const uint32_t check = logChecksum(copy.data(), copy.size());
+    std::memcpy(copy.data() + 12, &check, sizeof(check));
+    return copy;
+  };
+  assert(sealed(good) == good);
+  std::vector<std::vector<uint8_t>> bad;
+  bad.push_back({});
+  bad.push_back(std::vector<uint8_t>(good.begin(), good.end() - 1));
+  { auto copy = good; copy.push_back(0); bad.push_back(sealed(copy)); }
+  { auto copy = good; copy[0] ^= 0xff; bad.push_back(sealed(copy)); }  // Magic.
+  { auto copy = good; copy[2] = 9; bad.push_back(sealed(copy)); }       // Version.
+  { auto copy = good; copy[3] = 2; bad.push_back(sealed(copy)); }       // Count/length mismatch.
+  { auto copy = good; copy[3] = 200; copy.resize(sizeof(LogHeader) + 200 * sizeof(LogEvent)); bad.push_back(sealed(copy)); }
+  { auto copy = good; copy[sizeof(LogHeader) + 3] ^= 0x01; bad.push_back(copy); }  // One flipped bit in a record: checksum.
+  { auto copy = good; copy[12] ^= 0x01; bad.push_back(copy); }                       // Wrong checksum.
+  { auto copy = good; copy[4] ^= 0x01; bad.push_back(copy); }                        // Header field changed, checksum stale.
+  { std::vector<uint8_t> noise; for (unsigned i = 0; i < 40; ++i) noise.push_back(static_cast<uint8_t>(i * 37 + 11)); bad.push_back(noise); }
+  { std::vector<uint8_t> big2(4000, 0xA5); bad.push_back(big2); }
+  { std::vector<uint8_t> v1 = {0x53, 0x4c, 1, 3, 1, 0, 0, 0, 3, 0, 0, 0}; v1.resize(12 + 30); bad.push_back(v1); }  // Old 12-byte layout.
+  for (const auto& blobBytes : bad) {
+    Preferences::blobs["log"] = blobBytes;
+    rebootLog();
+    assert(eventLog.prevCount == 0 && eventLog.boot == 1 && logOf(evlog::Boot).size() == 1 && logOf(evlog::Boot)[0].b == 0);
+    assert(!eventLog.protectPrev && has(logDump("log prev"), "events=0 "));
+  }
+  Preferences::blobs["log"] = good; rebootLog();
+  assert(eventLog.prevCount == 4 && eventLog.boot == 2 && logOf(evlog::Boot)[0].b == 4);
+  { auto copy = good; copy[sizeof(LogHeader) + 3 * sizeof(LogEvent) + 4] = 250; Preferences::blobs["log"] = sealed(copy); rebootLog(); }  // Garbage record content is only printed.
+  assert(eventLog.prevCount == 4 && has(logDump("log prev"), "ms  ?\n"));
+  Preferences::blobs.clear(); Preferences::failBegin = true; rebootLog(); Preferences::failBegin = false;  // Flash unavailable.
+  assert(eventLog.prevCount == 0 && eventLog.boot == 1 && logOf(evlog::Boot).size() == 1);
+  // A wrong-type value under the key (e.g. an old 4-byte counter) is ignored too.
+  Preferences::blobs["log"] = {1, 2, 3, 4}; rebootLog(); assert(eventLog.prevCount == 0);
+
+  // A failed write leaves the previous (valid) blob untouched: one putBytes, nothing partial.
+  reset(); eventLog.begin(); logEvent(evlog::LoopGap, 0, 1); assert(eventLog.save(1));
+  const auto stored = Preferences::blobs["log"];
+  logEvent(evlog::LoopGap, 0, 2); Preferences::failBlobPut = true; assert(!eventLog.save(2)); Preferences::failBlobPut = false;
+  assert(Preferences::blobs["log"] == stored && Preferences::blobPuts == 1);
+  rebootLog(); assert(eventLog.prevCount == 3);
+}
+
+void eventLogSessionTests() {
+  // Panel/battery session: thinned JOGCMD, one-second summaries, quiet save, power loss, then USB `log prev`.
+  reset(); fakeResetReason = ESP_RST_BROWNOUT; setup(); fakeResetReason = ESP_RST_POWERON; loop();
+  auto pwr = logOf(evlog::Pwr);
+  assert(pwr.size() == 1 && pwr[0].tag == ESP_RST_BROWNOUT && pwr[0].a == ESP_RST_BROWNOUT && logOf(evlog::Boot).size() == 1);
+  assert(has(logDump("log"), "PWR BROWNOUT\n"));
+  for (auto reason : {ESP_RST_POWERON, ESP_RST_USB, ESP_RST_SW}) {
+    reset(); fakeResetReason = reason; eventLog.begin(); fakeResetReason = ESP_RST_POWERON;
+    assert(logOf(evlog::Pwr).size() == 1 && logOf(evlog::Pwr)[0].tag == reason);
+  }
+  reset(); logEvent(evlog::Pwr, 200, 200); assert(has(logDump("log"), "PWR ?\n"));  // Unknown reason code.
+
+  // A 10 Hz stream at constant percents logs only the first command, then summaries once per second.
+  reset(); setup(); loop();
+  const uint32_t start = clockMs;
+  jogFor("servojog 40 0", 3500, 100, 5);
+  auto jogs = logOf(evlog::Jog);
+  assert(jogs.size() == 1 && jogs[0].a == 40 * 256);
+  auto sums = logOf(evlog::JogSum);
+  assert(sums.size() == 3);  // Windows of about 1 s each (10 commands).
+  for (const auto& sum : sums) assert(sum.a == 10 && sum.tag == 100 && sum.b == 100);
+  // The in-progress window is flushed when the servo is released, before RELEASE; summaries print readably.
+  command("stop all");
+  sums = logOf(evlog::JogSum);
+  assert(sums.size() == 4 && sums[3].a == 5 && logOf(evlog::Release).size() == 1);
+  assert(logOf(evlog::JogSum).back().ms == logOf(evlog::Release)[0].ms);
+  const std::string out = logDump("log");
+  assert(has(out, "JOGSUM 10 cmds gap min=100 max=100 ms\n"));
+  assert(clockMs >= start + 3500);
+
+  // Percent changes of >= 5 points on either axis, gaps over 150 ms, the first all-zero command and sign flips are logged.
+  reset(); clockMs = 1000;
+  command("servojog 20 0");                          // first: logged
+  clockMs += 100; command("servojog 22 0");          // +2: summary only
+  clockMs += 100; command("servojog 24 3");          // +4 / +3 vs last logged (20 / 0): summary only
+  assert(logOf(evlog::Jog).size() == 1);
+  clockMs += 100; command("servojog 25 0");          // +5 vs 20: logged
+  assert(logOf(evlog::Jog).size() == 2 && logOf(evlog::Jog)[1].a == 25 * 256);
+  clockMs += 100; command("servojog 25 -5");         // fork 0 -> -5: logged
+  assert(logOf(evlog::Jog).size() == 3);
+  clockMs += 100; command("servojog 25 -3");         // within 5 of -5: not logged
+  assert(logOf(evlog::Jog).size() == 3);
+  clockMs += 151; command("servojog 25 -3");         // gap 151 > 150: logged
+  assert(logOf(evlog::Jog).size() == 4 && logOf(evlog::Jog)[3].b == 151);
+  clockMs += 150; command("servojog 25 -3");         // gap exactly 150: not logged
+  assert(logOf(evlog::Jog).size() == 4);
+  clockMs += 100; command("servojog 0 0");           // first all-zero: logged
+  assert(logOf(evlog::Jog).size() == 5 && logOf(evlog::Jog)[4].a == 0);
+  clockMs += 100; command("servojog 0 0");           // zero keepalives are not
+  clockMs += 100; command("servojog 0 0");
+  assert(logOf(evlog::Jog).size() == 5);
+  clockMs += 100; command("servojog 4 0");           // small step away from zero: summary only
+  assert(logOf(evlog::Jog).size() == 5);
+  clockMs += 100; command("servojog 0 0"); assert(logOf(evlog::Jog).size() == 6);  // back to zero: logged
+  clockMs += 100; command("servojog -3 0"); clockMs += 100; command("servojog 3 0");  // +-3: the jitter of a stick is not
+  assert(logOf(evlog::Jog).size() == 6);
+  clockMs += 100; command("servojog -30 0"); assert(logOf(evlog::Jog).size() == 7);
+  assert(logOf(evlog::JogRej).empty());
+  // Summaries never decide the persistence: they are ordinary events (2 s quiet rule applies).
+
+  // The whole session survives power loss right after the quiet save, and shows up as `log prev` after a cold boot.
+  reset(); setup(); loop();
+  jogFor("servojog 30 0", 1500, 100, 20);
+  command("servojog 0 0");
+  for (clockMs += 20; clockMs < 4700; clockMs += 20) loop();  // The servo is released 3 s after the last command.
+  assert(!anyServoActive() && Preferences::blobPuts == 0);
+  for (; clockMs < 7000; clockMs += 20) loop();
+  assert(Preferences::blobPuts == 1 && !eventLog.dirty);
+  const uint32_t savedTotal = eventLog.total;
+  const std::vector<uint8_t> flash = Preferences::blobs["log"];  // Power is cut here: only this survives.
+  rebootLog();
+  assert(Preferences::blobs["log"] == flash && eventLog.prevCount == savedTotal && eventLog.boot == 2 && eventLog.protectPrev);
+  std::string prevDump = logDump("log prev");
+  assert(has(prevDump, "PWR poweron\n") && has(prevDump, "JOGCMD b=30 f=0") && has(prevDump, "JOGSUM ") && has(prevDump, "RELEASE bucket idle"));
+  assert(occurrences(prevDump, "LOG ") == savedTotal + 2);
+  // The booted-up session must not overwrite the stored one before it did real work (USB reconnect, serial-monitor resets).
+  for (clockMs = 100000; clockMs < 130000; clockMs += 1000) loop();
+  assert(Preferences::blobs["log"] == flash && Preferences::blobPuts == 1);
+  rebootLog(); assert(eventLog.prevCount == savedTotal && eventLog.boot == 2);  // Still the first session; counter advances only when saved.
+  assert(logDump("log prev") .find("JOGCMD b=30 f=0") != std::string::npos);
+  // Once the new session did something (a jog) it saves normally and replaces the old one.
+  command("servojog 10 0"); assert(!eventLog.protectPrev);
+  command("stop all");
+  for (clockMs += 20; clockMs < 140000; clockMs += 20) loop();
+  assert(Preferences::blobPuts == 2 && Preferences::blobs["log"] != flash && blobHeader(Preferences::blobs["log"]).boot == 2);
+  // Explicit `log clear` lifts the protection.
+  Preferences::blobs["log"] = flash; rebootLog(); assert(eventLog.protectPrev);
+  command("log clear"); assert(!eventLog.protectPrev && Preferences::blobs.empty());
+}
+
+void eventLogTests() {
+  eventLogRingTests();
+  eventLogJogTests();
+  eventLogPersistTests();
+  eventLogSessionTests();
+}
+
 #ifdef MINI_SKIDI_BLE_CONSOLE
 void bleJogTests() {
   reset(); Preferences::store = {{"bucketMin", 10}, {"bucketMax", 170}};
@@ -1175,6 +1681,77 @@ void bleJogTests() {
   clockMs = 6000 + 2999; loop(); assert(bucketServo.isJogging());
   clockMs = 6000 + 3000; loop(); stopped(); assert(!bleMotionActive);
 }
+
+void eventLogBleTests() {
+  // Link transitions: connect/auth, parameter changes (interval 1.25 ms, supervision 10 ms units) and disconnects.
+  reset(); setup(); loop();
+  auto links = logOf(evlog::Link);
+  assert(links.size() == 1 && links[0].tag == 3 && links[0].a == 24 && links[0].b == 600);
+  loop(); assert(logOf(evlog::Link).size() == 1);  // Unchanged: nothing logged.
+  ble_console::testAuthenticated = false; clockMs += 10; loop();
+  links = logOf(evlog::Link); assert(links.size() == 2 && links[1].tag == 1);
+  ble_console::testAuthenticated = true; ble_console::testInterval = 12; ble_console::testSupervision = 400; clockMs += 10; loop();
+  links = logOf(evlog::Link); assert(links.size() == 3 && links[2].tag == 3 && links[2].a == 12 && links[2].b == 400);
+  ble_console::testEnabled = false; ble_console::testDisconnectReason = 19; clockMs += 10; loop();
+  assert(logOf(evlog::LinkDown).size() == 1 && logOf(evlog::LinkDown)[0].a == 19 && logOf(evlog::LinkDown)[0].tag == 0);
+  const std::string out = logDump("log");
+  assert(has(out, "LINK auth=1 itvl=30000 us sup=6000 ms\n") && has(out, "LINK auth=0 itvl=30000 us sup=6000 ms\n"));
+  assert(has(out, "LINK auth=1 itvl=15000 us sup=4000 ms\n") && has(out, "LINK down reason=19\n"));
+
+  // JOGCMD carries the time the command waited in the inbox; stale and refused commands show up as BLEDROP.
+  ble_console::Command queued{};
+  std::snprintf(queued.text, sizeof(queued.text), "servojog 40 0");
+  reset(); setup(); loop();
+  assert(ble_console::testInbox.enqueue(queued, 0)); clockMs = 120; loop();
+  auto jogs = logOf(evlog::Jog);
+  assert(jogs.size() == 1 && jogs[0].tag == 120 && jogs[0].a == 40 * 256 && logOf(evlog::BleDrop).empty());
+  reset(); setup(); loop();
+  assert(ble_console::testInbox.enqueue(queued, 0)); clockMs = 250; loop();  // Older than MaxAgeMs: dropped silently.
+  assert(logOf(evlog::Jog).empty() && ble_console::inboxCounters().stale == 1 && !anyServoActive());
+  bleCommand("servojog 40 0");
+  auto drops = logOf(evlog::BleDrop);
+  assert(drops.size() == 1 && drops[0].tag == 2 && drops[0].a == 0 && drops[0].b == 1);
+  assert(logOf(evlog::Jog).size() == 1 && logOf(evlog::Jog)[0].tag == 0);
+  bleCommand("servojog 40 0"); assert(logOf(evlog::BleDrop).size() == 1);  // Nothing new lost.
+  reset(); setup(); loop();
+  assert(ble_console::testInbox.enqueue(queued, 0) && !ble_console::testInbox.enqueue(queued, 0));  // One-slot inbox: second refused.
+  loop();
+  drops = logOf(evlog::BleDrop);
+  assert(drops.size() == 1 && drops[0].tag == 1 && drops[0].a == 1 && drops[0].b == 0 && logOf(evlog::Jog).size() == 1);
+  // A non-BLE command does not consume or report the inbox counters.
+  reset(); setup(); loop(); command("servojog 10 0");
+  assert(logOf(evlog::Jog)[0].tag == evlog::NotBle && logOf(evlog::BleDrop).empty());
+
+  // Release reasons that only exist over BLE, and the stop source.
+  reset(); setup(); loop();
+  bleCommand("servojog 50 50"); bleCommand("stop all");
+  assert(releaseCause(0) == evlog::Stop && releaseCause(1) == evlog::Stop);
+  assert(logOf(evlog::StopAll).size() == 1 && logOf(evlog::StopAll)[0].tag == 2 && logOf(evlog::StopAll)[0].a == 1);
+  reset(); setup(); loop();
+  bleCommand("servojog 50 50");
+  ble_console::testInbox.endSession(); ble_console::testInbox.beginSession(); loop();
+  assert(releaseCause(0) == evlog::LinkLost && releaseCause(1) == evlog::LinkLost);
+  reset(); setup(); loop();
+  bleCommand("servojog 50 0"); ble_console::testInbox.requestStop(); loop();
+  assert(releaseCause(0) == evlog::Stop && logOf(evlog::StopAll).size() == 1 && logOf(evlog::StopAll)[0].tag == 2);
+  reset(); setup(); loop();
+  bleCommand("servojog 50 0"); bleCommand("monitor on");
+  assert(releaseCause(0) == evlog::MonitorMode && logOf(evlog::Release).size() == 1);
+  reset(); setup(); loop();
+  bleCommand("motor left forward"); bleCommand("monitor on");  // Transition pending until the motor stops.
+  bleCommand("servojog 10 0");
+  assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Monitor && logOf(evlog::JogRej)[0].a == 10);
+
+  // `log` over BLE: paced at 8 ms per line by loop(), complete, and idle-time autosave still works afterwards.
+  reset(); setup(); loop();
+  for (int i = 0; i < 40; ++i) logEvent(evlog::LoopGap, 0, static_cast<int16_t>(i));
+  drainOutput(); bleCommand("log");
+  for (int pass = 0; pass < 400 && eventLog.dumping; ++pass) { clockMs += 8; loop(); }
+  assert(!eventLog.dumping);
+  const std::string dump = drainOutput();
+  assert(occurrences(dump, "LOOPGAP ") == 40 && has(dump, "LOG end\n") && !has(dump, "truncated"));
+  clockMs += 20000; loop(); loop(); assert(Preferences::blobPuts == 1);
+}
 #endif
 
 int main() {
@@ -1182,7 +1759,9 @@ int main() {
   monitorModeTests();
   std::cout << "PASS: BLE monitor mode, WiFi/UDP/TCP lifecycle, radio-off retry and OTA interlock\n";
   bleJogTests();
-  std::cout << "PASS: BLE servojog link-loss, stop and monitor-transition release\n";
+  eventLogTests();
+  eventLogBleTests();
+  std::cout << "PASS: BLE servojog link-loss, stop and monitor-transition release, event log\n";
 #else
   diagnosticTests();
   motorDriverTests();
@@ -1536,6 +2115,7 @@ int main() {
   servoJogTests();
   servoJogEasingTests();
   servoCalTests();
-  std::cout << "PASS: real firmware parser, ramp/deadlines, servojog easing/deadman/hold/limits, servocal calibration and persistence, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
+  eventLogTests();
+  std::cout << "PASS: real firmware parser, ramp/deadlines, servojog easing/deadman/hold/limits, servocal calibration and persistence, event log, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
 #endif
 }

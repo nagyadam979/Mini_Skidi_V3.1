@@ -34,6 +34,7 @@ NetworkClient telnetClient;
 // a stalled reader may lose logs, but cannot hold up the motor deadlines.
 class MirroredConsole {
  public:
+  bool idle() const { return length_ == 0; }  // Everything accepted so far has reached the sinks.
   void println() { append("\n"); }
   void println(const char* text) { Diagnostics.console(text); append(text); append("\n"); }
   void printf(const char* format, ...) {
@@ -105,6 +106,212 @@ class MirroredConsole {
 };
 
 MirroredConsole Console;
+
+// ---- Event log: 10-byte records in a RAM ring, newest copied to flash only while everything is idle.
+// logEvent() allocates and prints nothing, so it is safe in the servo hot paths. Readout: `log`.
+namespace evlog {
+enum Code : uint8_t { Boot = 1, Jog, JogRej, Engage, Release, Summary, Deadman, Limit, Rate0, Link, LinkDown,
+                      StopAll, LoopGap, BleDrop, CmdDrop, JogSum, Pwr, CodeCount };
+enum Reject : uint8_t { Argc = 1, Value, Monitor, WiFiLost, Ledc, Ota, Fault, Motor, Busy, Fail };
+enum Cause : uint8_t { Idle = 1, Stop, LinkLost, Off, MonitorMode, FaultStop, MotorTake, Other };
+constexpr uint8_t NotBle = 255;  // JOGCMD tag when the command did not come over BLE.
+constexpr uint16_t Magic = 0x4c53, Version = 2;  // Version 2: 16-byte header with checksum.
+}  // namespace evlog
+
+struct __attribute__((packed)) LogEvent { uint32_t ms; uint8_t code, tag; int16_t a, b; };
+struct __attribute__((packed)) LogHeader { uint16_t magic; uint8_t version, count; uint32_t boot, total, check; };
+static_assert(sizeof(LogEvent) == 10 && sizeof(LogHeader) == 16);
+
+// FNV-1a over the whole blob except the checksum field itself (bytes 12..15).
+uint32_t logChecksum(const uint8_t* data, size_t length) {
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < length; ++i) if (i < 12 || i >= 16) hash = (hash ^ data[i]) * 16777619u;
+  return hash;
+}
+
+inline int16_t sat16(uint32_t value) { return static_cast<int16_t>(value > 32767U ? 32767U : value); }
+inline uint8_t sat8(uint32_t value) { return static_cast<uint8_t>(value > 255U ? 255U : value); }
+
+struct EventLog {
+  static constexpr uint32_t Ring = smoke::SERVO_LOG_RING_EVENTS, Persist = smoke::SERVO_LOG_PERSIST_EVENTS;
+  static constexpr size_t BlobMax = sizeof(LogHeader) + Persist * sizeof(LogEvent);
+
+  LogEvent ring[Ring] = {};
+  uint8_t prev[BlobMax] = {};  // Previous boot's stored blob (header + records), valid when prevCount > 0.
+  uint32_t total = 0, boot = 0, prevCount = 0, prevBoot = 0, prevTotal = 0;
+  uint32_t lastEventMs = 0, lastSaveMs = 0, saves = 0, saveFails = 0;
+  bool dirty = false, haveSaved = false, protectPrev = false;  // protectPrev: no autosave until this boot did real work.
+  // Jog gap, loop gap, BLE link and inbox counter baselines.
+  uint32_t lastJogMs = 0, lastLoopMs = 0, lastPollMs = 0, cmdDrops = 0;
+  bool haveJog = false, haveLoop = false, polled = false, prevZero = true;
+  // Thinned JOGCMD: the last logged percents, and the running one-second summary.
+  int8_t lastBucket = 0, lastFork = 0;
+  uint16_t sumCount = 0, sumMin = 65535, sumMax = 0;
+  uint32_t sumStartMs = 0;
+  uint8_t linkState = 0;
+  uint16_t linkInterval = 0, linkSupervision = 0;
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  ble_console::InboxCounters seen{};
+#endif
+  // `log` readout state machine: one line per paced loop pass.
+  bool dumping = false, dumpPrev = false, dumpFromBle = false;
+  uint32_t dumpSeq = 0, dumpEnd = 0, dumpMs = 0;
+
+  uint32_t count() const { return total < Ring ? total : Ring; }
+  uint32_t lost() const { return total - count(); }
+  const LogEvent& at(uint32_t seq) const { return ring[seq % Ring]; }
+  LogEvent prevAt(uint32_t index) const {
+    LogEvent event;
+    std::memcpy(&event, prev + sizeof(LogHeader) + index * sizeof(LogEvent), sizeof(event));
+    return event;
+  }
+
+  void add(uint8_t code, uint8_t tag, int16_t a, int16_t b) {
+    const uint32_t now = millis();
+    ring[total % Ring] = LogEvent{now, code, tag, a, b};
+    ++total;
+    lastEventMs = now;
+    dirty = true;
+    if (code == evlog::Jog || code == evlog::Engage || code == evlog::JogRej) protectPrev = false;
+  }
+
+  // Loads the previous boot's blob (ignored unless magic, version and length agree) and logs BOOT.
+  void begin() {
+    Preferences store;
+    boot = 1;
+    if (store.begin("skidilog", false)) {
+      const size_t length = store.getBytesLength("log");
+      LogHeader header{};
+      if (length >= sizeof(header) && length <= BlobMax && store.getBytes("log", prev, length) == length) {
+        std::memcpy(&header, prev, sizeof(header));
+        if (header.magic == evlog::Magic && header.version == evlog::Version && header.count <= Persist &&
+            length == sizeof(header) + header.count * sizeof(LogEvent) && header.check == logChecksum(prev, length)) {
+          prevCount = header.count; prevBoot = header.boot; prevTotal = header.total;
+          boot = header.boot + 1;  // The counter survives as long as a blob exists.
+          protectPrev = true;      // Keep the stored session until this boot has something new to say.
+        }
+      }
+      store.end();
+    }
+    const uint8_t reason = static_cast<uint8_t>(esp_reset_reason());
+    add(evlog::Pwr, reason, reason, 0);
+    add(evlog::Boot, reason, sat16(boot), sat16(prevCount));
+  }
+
+  // Gap since the previous servojog was processed; the first one after boot reports 65535 (saturated).
+  int16_t jogGap(uint32_t now) {
+    const uint32_t gap = now - lastJogMs;
+    const bool first = !haveJog;
+    lastJogMs = now; haveJog = true;
+    return static_cast<int16_t>(first || gap > 65535U ? 65535U : gap);
+  }
+
+  // Thinned JOGCMD policy: log the first command, a change of >= 5 points on either axis, a gap over 150 ms or the
+  // first all-zero command; everything else only feeds the one-second summary (count, min/max gap).
+  bool jogWorthLogging(int bucket, int fork, int16_t gap) {
+    const uint16_t g = static_cast<uint16_t>(gap);
+    const bool first = g == 65535 || !haveJog, zero = bucket == 0 && fork == 0;
+    const bool log = first || g > 150 || std::abs(bucket - lastBucket) >= 5 || std::abs(fork - lastFork) >= 5 || (zero && !prevZero);
+    prevZero = zero;
+    if (log) { lastBucket = static_cast<int8_t>(bucket); lastFork = static_cast<int8_t>(fork); }
+    return log;
+  }
+  void flushJogSum() {
+    if (sumCount) add(evlog::JogSum, sat8(sumMin == 65535 ? 0 : sumMin), sat16(sumCount), sat16(sumMax));
+    sumCount = sumMax = 0; sumMin = 65535;
+  }
+  void jogSummary(uint32_t now, uint16_t gap) {
+    if (sumCount && now - sumStartMs >= 1000) flushJogSum();
+    if (!sumCount) sumStartMs = now;
+    ++sumCount;
+    if (gap != 65535) { if (gap > sumMax) sumMax = gap; if (gap < sumMin) sumMin = gap; }
+  }
+
+  // Only while an output is engaged: an idle-time gap is not evidence and must not wake the flash writer.
+  void loopEntered(uint32_t now, bool engaged) {
+    if (haveLoop && engaged && now - lastLoopMs > smoke::SERVO_LOG_LOOP_GAP_MS) add(evlog::LoopGap, 0, sat16(now - lastLoopMs), 0);
+    lastLoopMs = now; haveLoop = true;
+  }
+
+  // Quiet-time persistence: called only with every output released. Never writes while engaged.
+  void service(uint32_t now, bool quiet) {
+    if (!dirty || !quiet || protectPrev || now - lastEventMs < smoke::SERVO_LOG_SAVE_QUIET_MS) return;
+    if (haveSaved && now - lastSaveMs < smoke::SERVO_LOG_SAVE_MIN_INTERVAL_MS) return;  // Also paces retries.
+    save(now);
+  }
+
+  bool save(uint32_t now) {
+    const uint32_t keep = count() < Persist ? count() : Persist;
+    uint8_t blob[BlobMax];
+    LogHeader header{evlog::Magic, static_cast<uint8_t>(evlog::Version), static_cast<uint8_t>(keep), boot, total, 0};
+    std::memcpy(blob, &header, sizeof(header));
+    const uint32_t first = (total - keep) % Ring, head = keep < Ring - first ? keep : Ring - first;  // Ring wraps once at most.
+    std::memcpy(blob + sizeof(header), ring + first, head * sizeof(LogEvent));
+    std::memcpy(blob + sizeof(header) + head * sizeof(LogEvent), ring, (keep - head) * sizeof(LogEvent));
+    const size_t length = sizeof(header) + keep * sizeof(LogEvent);
+    header.check = logChecksum(blob, length);
+    std::memcpy(blob, &header, sizeof(header));
+    Preferences store;
+    bool ok = store.begin("skidilog", false);
+    ok = ok && store.putBytes("log", blob, length) == length;
+    store.end();
+    lastSaveMs = now; haveSaved = true;
+    if (ok) { dirty = false; ++saves; } else ++saveFails;
+    haveLoop = false;  // The flash write itself must not show up as a loop stall.
+    return ok;
+  }
+
+  // Empties the ring and the stored blob (and the previous-boot copy); the boot counter is kept.
+  bool clear() {
+    total = prevCount = prevTotal = 0;
+    dirty = dumping = protectPrev = false;
+    Preferences store;
+    const bool ok = store.begin("skidilog", false) && (store.remove("log") || store.getBytesLength("log") == 0);
+    store.end();
+    return ok;
+  }
+
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  // Logs link transitions and connection parameter changes (interval in 1.25 ms, supervision in 10 ms units).
+  void pollLink(uint32_t now) {
+    if (polled && now - lastPollMs < 5) return;
+    polled = true; lastPollMs = now;
+    const auto ble = ble_console::status();
+    const uint8_t state = static_cast<uint8_t>((ble.connected ? 1 : 0) | (ble.authenticated ? 2 : 0));
+    const uint16_t interval = ble.connected ? ble.intervalUnits : 0, supervision = ble.connected ? ble.supervisionUnits : 0;
+    if (state == linkState && interval == linkInterval && supervision == linkSupervision) return;
+    linkState = state; linkInterval = interval; linkSupervision = supervision;
+    if (ble.connected) add(evlog::Link, state, static_cast<int16_t>(interval), static_cast<int16_t>(supervision));
+    else add(evlog::LinkDown, state, static_cast<int16_t>(ble.diagnostics.disconnectReason), 0);
+  }
+
+  // Called when a servojog from BLE is processed: logs the inbox losses since the last such command and
+  // returns the command's queue wait (ms) for the JOGCMD tag.
+  uint8_t noteInbox(const ble_console::InboxCounters& now) {
+    // refused = busy + stopBlocked; late = stale + unauth (both ways the command never reached a handler).
+    const uint32_t refused = now.busy - seen.busy + now.stopBlocked - seen.stopBlocked,
+                   late = now.stale - seen.stale + now.unauth - seen.unauth;
+    if (refused | late) add(evlog::BleDrop, sat8(now.enqueued - seen.enqueued), sat16(refused), sat16(late));
+    seen = now;
+    return static_cast<uint8_t>(now.lastAgeMs > 254 ? 254 : now.lastAgeMs);
+  }
+#endif
+};
+
+EventLog eventLog;
+uint8_t stopCause = evlog::Other;    // Why the next InteractiveServo::stop() releases; see CauseScope.
+uint8_t guardReason = evlog::Fault;  // Why actuatorStartAllowed() last refused.
+
+inline void logEvent(uint8_t code, uint8_t tag = 0, int16_t a = 0, int16_t b = 0) { eventLog.add(code, tag, a, b); }
+
+struct CauseScope {
+  explicit CauseScope(uint8_t cause) : saved_(stopCause) { stopCause = cause; }
+  ~CauseScope() { stopCause = saved_; }
+  CauseScope(const CauseScope&) = delete;
+  CauseScope& operator=(const CauseScope&) = delete;
+ private:
+  uint8_t saved_;
+};
 
 bool ledcFailureLatched = false;
 
@@ -419,6 +626,7 @@ class InteractiveServo {
   bool isActive() const { return active_; }
   bool isJogging() const { return active_ && jogMode_; }
   bool isReleased() const { return !pwmAttached_; }
+  uint8_t id() const { return pin_ == smoke::PIN_FORK_SERVO ? 1 : 0; }  // Event log servo tag.
 
   bool start(uint8_t angle, uint32_t nowMs, uint32_t signalDurationMs) {
     if (ledcFailureLatched || active_ || angle < minAngle_ || angle > maxAngle_ ||
@@ -463,8 +671,11 @@ class InteractiveServo {
       remainder_ = 0;
       rateMdps_ = 0;
       lastUpdateMs_ = nowMs;
+      dutyWrites_ = maxStep_ = 0;
+      atLimit_ = false;
       if (!writePosition()) return false;
       hasPosition_ = true;
+      logEvent(evlog::Engage, id(), est10());
       Console.printf("JOG %s engaged\n", name_);
     }
     targetRateMdps_ = static_cast<int32_t>(percent) * smoke::SERVO_JOG_MAX_DPS * 10;
@@ -488,7 +699,7 @@ class InteractiveServo {
     return writePosition();
   }
 
-  bool stop() {
+  __attribute__((noinline)) bool stop() {
     bool ok = true;
     if (pwmAttached_) {
       const bool zeroed = ledcWrite(pin_, 0);
@@ -497,6 +708,7 @@ class InteractiveServo {
       ok = zeroed && detached;
     }
     if (active_) { hasStopped_ = true; stoppedAtMs_ = millis(); }
+    if (active_ && jogMode_) logRelease();  // Only a real release: stopAll() also calls stop() on idle servos.
     active_ = jogMode_ = false;
     rateMdps_ = targetRateMdps_ = remainder_ = 0;
     lastDuty_ = kNoDuty;
@@ -517,6 +729,12 @@ class InteractiveServo {
   }
 
  private:
+  __attribute__((noinline)) void logRelease() const {
+    eventLog.flushJogSum();
+    logEvent(evlog::Release, static_cast<uint8_t>(id() | (stopCause << 1)), est10());
+    logEvent(evlog::Summary, id(), sat16(dutyWrites_), sat16(maxStep_));
+  }
+  int16_t est10() const { return static_cast<int16_t>(currentAngle_ / 100); }  // Degrees x 10.
   int32_t clampMdeg(int32_t mdeg) const {
     const int32_t low = static_cast<int32_t>(minAngle_) * 1000, high = static_cast<int32_t>(maxAngle_) * 1000;
     return mdeg < low ? low : (mdeg > high ? high : mdeg);
@@ -582,18 +800,30 @@ class InteractiveServo {
     const uint32_t to = release ? smoke::SERVO_JOG_IDLE_RELEASE_MS : sinceCmd;
     lastUpdateMs_ = nowMs;
     bool clamped = false;
+    const int32_t rateBefore = rateMdps_;
     if (to > from) {
       if (from < smoke::SERVO_JOG_HOLD_MS) {
         const uint32_t live = (to < smoke::SERVO_JOG_HOLD_MS ? to : smoke::SERVO_JOG_HOLD_MS) - from;
         clamped = advanceJog(live, targetRateMdps_);
       }
       if (to >= smoke::SERVO_JOG_HOLD_MS) {  // Deadman: no refresh, so ease to a stop.
+        if (targetRateMdps_ != 0) {  // Logged once: the target is zero from here on.
+          logEvent(evlog::Deadman, id(), static_cast<int16_t>(targetRateMdps_ / (smoke::SERVO_JOG_MAX_DPS * 10)), sat16(sinceCmd));
+        }
         targetRateMdps_ = 0;
         const uint32_t idle = to - (from > smoke::SERVO_JOG_HOLD_MS ? from : smoke::SERVO_JOG_HOLD_MS);
         clamped = advanceJog(idle, 0) || clamped;
       }
     }
+    if (rateBefore != 0 && rateMdps_ == 0 && !clamped) logEvent(evlog::Rate0, id(), est10(), sat16(sinceCmd));
+    if (clamped && !atLimit_) {  // Rising edge only; advanceJog() reports the limit on every tick while pushing.
+      atLimit_ = true;
+      logEvent(evlog::Limit, static_cast<uint8_t>(id() | (currentAngle_ >= static_cast<int32_t>(maxAngle_) * 1000 ? 2 : 0)), est10());
+    } else if (currentAngle_ > static_cast<int32_t>(minAngle_) * 1000 && currentAngle_ < static_cast<int32_t>(maxAngle_) * 1000) {
+      atLimit_ = false;
+    }
     if (!release) return writeJogPosition(rateMdps_ == 0 || clamped);
+    CauseScope cause(evlog::Idle);
     const bool ok = stop();
     Console.printf("JOG %s released at %ld.%ld deg\n", name_, static_cast<long>(currentAngle_ / 1000),
                    static_cast<long>(currentAngle_ % 1000 / 100));
@@ -615,8 +845,17 @@ class InteractiveServo {
   bool writePosition() { return writeDuty(dutyNow()); }
   bool writeDuty(uint32_t duty) {
     if (duty == lastDuty_) return true;  // Touch the peripheral only when the pulse changes.
-    if (ledcWrite(pin_, duty)) { lastDuty_ = duty; return true; }
+    if (ledcWrite(pin_, duty)) {
+      if (lastDuty_ != kNoDuty) {
+        const uint32_t step = duty > lastDuty_ ? duty - lastDuty_ : lastDuty_ - duty;
+        if (step > maxStep_) maxStep_ = step;
+      }
+      ++dutyWrites_;
+      lastDuty_ = duty;
+      return true;
+    }
     ledcFailureLatched = true;
+    CauseScope cause(evlog::FaultStop);
     stop();
     Console.printf("ERROR servo %s: PWM write failed; reset required\n", name_);
     return false;
@@ -634,6 +873,9 @@ class InteractiveServo {
   int32_t startAngle_ = 0, currentAngle_ = 0, targetAngle_ = 0;
   // Jog: eased rate and commanded target (milli-degrees/s), sub-step carry (1/2000 mdeg).
   int32_t rateMdps_ = 0, targetRateMdps_ = 0, remainder_ = 0;
+  // Event log summary since the jog engaged: LEDC duty writes and the largest single step (counts).
+  uint32_t dutyWrites_ = 0, maxStep_ = 0;
+  bool atLimit_ = false;
 };
 
 InteractiveServo bucketServo("bucket", smoke::PIN_BUCKET_SERVO, smoke::BUCKET_MIN_ANGLE,
@@ -740,9 +982,13 @@ bool anyMotorActive() {
 
 bool anyServoActive() { return bucketServo.isActive() || forkServo.isActive(); }
 
+// Nothing is energized (a static-level motor is active without a PWM attachment, so check both).
+bool systemQuiet() { return !anyMotorActive() && !anyServoActive() && !otaInProgress; }
+
 // A DC motor command takes over from servos that are only jog-held (joystick control), so the
 // tracks never wait for the servo hold to expire. A plain `servo <angle>` command is not taken over.
 bool releaseJoggingServosForMotor() {
+  CauseScope cause(evlog::MotorTake);
   for (InteractiveServo* servo : {&bucketServo, &forkServo}) {
     if (servo->isJogging()) servo->stop();
   }
@@ -754,7 +1000,8 @@ bool allOutputsReleased() {
          bucketServo.isReleased() && forkServo.isReleased();
 }
 
-bool stopAll(const char* reason) {
+bool stopAll(const char* reason, const uint8_t cause = evlog::Other) {
+  CauseScope scope(cause);
   const bool wasActive = anyMotorActive() || anyServoActive();
   const bool leftOk = leftMotor.stop();
   const bool rightOk = rightMotor.stop();
@@ -797,6 +1044,7 @@ void printHelp() {
   Console.printf("  level <left|right|arm> <direction> [duration_ms]  (static level probe, max %u ms)\n",
                  smoke::LEVEL_MAX_DURATION_MS);
   Console.println("  stop left | stop right | stop arm | stop all");
+  Console.println("  log | log prev | log clear | log save  (event log)");
 #ifdef MINI_SKIDI_BLE_CONSOLE
   Console.println("  monitor on | monitor off (BLE or USB)");
   Console.println("  BLE pulses max 500 ms; level via USB or TCP");
@@ -896,6 +1144,75 @@ void rejectCommand(const char* reason) {
   Console.printf("Command rejected: %s. Type 'help'.\n", reason);
 }
 
+// ---- `log` readout. One paced line per loop pass, only when the console buffer is empty, so the
+// transports (USB TX ring, slow BLE notify drain) are never outrun and no byte is dropped.
+const char* const kResetNames[] = {"unknown", "poweron", "ext", "sw", "panic", "int_wdt", "task_wdt", "wdt", "deepsleep", "BROWNOUT", "sdio", "usb", "jtag", "efuse", "pwr_glitch", "cpu_lockup"};
+const char* const kCauseNames[] = {"?", "idle", "stopall", "link", "servooff", "monitor", "fault", "motor", "other"};
+// One format per event code; every format consumes (str, p, q, r, t) in order, %.0s skips an unused string.
+const char* const kLogFormats[] = {
+    "%.0s?", "%.0sBOOT boot=%d prev=%d", "%.0sJOGCMD b=%d f=%d gap=%d ms q=%d", "%.0sJOGREJ why=%d b=%d f=%d",
+    "ENGAGE %s est=%d.%d", "RELEASE %s est=%d.%d", "DUTY %s writes=%d maxstep=%d", "DEADMAN %s held=%d%% since=%d ms",
+    "LIMIT %s est=%d.%d", "RATE0 %s est=%d.%d since=%d ms", "%.0sLINK auth=%d itvl=%d us sup=%d ms", "%.0sLINK down reason=%d",
+    "STOPALL %s active=%d", "%.0sLOOPGAP %d ms", "%.0sBLEDROP in=%d refused=%d late=%d", "%.0sCMDDROP",
+    "%.0sJOGSUM %d cmds gap min=%d max=%d ms", "PWR %s"};
+
+void formatLogEvent(const LogEvent& e, char* body, const size_t size) {
+  char who[20] = "";
+  const char* str = who;
+  int p = 0, q = 0, r = 0, t = 0;
+  const int est = e.a, servoId = e.tag & 1;
+  const char* const servo = servoId ? "fork" : "bucket";
+  switch (e.code) {
+    case evlog::Boot: p = e.a; q = e.b; break;
+    case evlog::JogRej: p = e.tag; q = e.a; r = e.b; break;
+    case evlog::JogSum: p = e.a; q = e.tag; r = e.b; break;
+    case evlog::Pwr: str = e.tag < sizeof(kResetNames) / sizeof(kResetNames[0]) ? kResetNames[e.tag] : "?"; break;
+    case evlog::Jog: p = e.a >> 8; q = static_cast<int8_t>(e.a & 0xff); r = static_cast<uint16_t>(e.b); t = e.tag; break;
+    case evlog::Release: std::snprintf(who, sizeof(who), "%s %s", servo, kCauseNames[(e.tag >> 1) <= evlog::Other ? e.tag >> 1 : 0]); break;
+    case evlog::Limit: std::snprintf(who, sizeof(who), "%s %s", servo, e.tag & 2 ? "max" : "min"); break;
+    case evlog::Summary: case evlog::Deadman: str = servo; p = e.a; q = e.b; break;
+    case evlog::Link: p = (e.tag >> 1) & 1; q = e.a * 1250; r = e.b * 10; break;
+    case evlog::LinkDown: case evlog::LoopGap: p = e.a; break;
+    case evlog::StopAll: str = e.tag == 0 ? "usb" : (e.tag == 1 ? "tcp" : "ble"); p = e.a; break;
+    case evlog::BleDrop: p = e.tag; q = e.a; r = e.b; break;
+    default: str = servo; break;
+  }
+  if (e.code == evlog::Engage || e.code == evlog::Release || e.code == evlog::Limit || e.code == evlog::Rate0) {
+    if (e.code != evlog::Release && e.code != evlog::Limit) str = servo;
+    p = est / 10; q = est % 10; r = e.b;
+  }
+  std::snprintf(body, size, kLogFormats[e.code < evlog::CodeCount ? e.code : 0], str, p, q, r, t);
+}
+
+void startLogDump(const bool previous, const bool fromBle) {
+  EventLog& log = eventLog;
+  log.dumping = true; log.dumpPrev = previous; log.dumpFromBle = fromBle; log.dumpMs = millis();
+  if (previous) { log.dumpSeq = 0; log.dumpEnd = log.prevCount; }
+  else { log.dumpEnd = log.total; log.dumpSeq = log.total - log.count(); }
+  Console.printf("LOG %s ring=%lu events=%lu lost=%lu boot=%lu saves=%lu fails=%lu\n", previous ? "prev" : "header",
+                 static_cast<unsigned long>(previous ? EventLog::Persist : EventLog::Ring),
+                 static_cast<unsigned long>(previous ? log.prevTotal : log.total),
+                 static_cast<unsigned long>(previous ? log.prevTotal - log.prevCount : log.lost()),
+                 static_cast<unsigned long>(previous ? log.prevBoot : log.boot), static_cast<unsigned long>(log.saves), static_cast<unsigned long>(log.saveFails));
+}
+
+void serviceLogDump(const uint32_t nowMs) {
+  EventLog& log = eventLog;
+  if (!log.dumping || !Console.idle() ||
+      nowMs - log.dumpMs < (log.dumpFromBle ? smoke::SERVO_LOG_BLE_LINE_INTERVAL_MS : smoke::SERVO_LOG_LINE_INTERVAL_MS)) return;
+  log.dumpMs = nowMs;
+  if (static_cast<int32_t>(log.dumpEnd - log.dumpSeq) <= 0) {
+    log.dumping = false;
+    Console.println("LOG end");
+    return;
+  }
+  const LogEvent event = log.dumpPrev ? log.prevAt(log.dumpSeq) : log.at(log.dumpSeq);
+  ++log.dumpSeq;
+  char body[96];
+  formatLogEvent(event, body, sizeof(body));
+  Console.printf("LOG %6lu ms  %s\n", static_cast<unsigned long>(event.ms), body);
+}
+
 InteractiveMotor* selectMotor(const char* name) {
   if (std::strcmp(name, "left") == 0) {
     return &leftMotor;
@@ -909,13 +1226,27 @@ InteractiveMotor* selectMotor(const char* name) {
   return nullptr;
 }
 
+// log | log prev | log clear | log save. Flash is only touched while nothing is energized.
+void handleLog(char* const* tokens, const size_t tokenCount, const ConsoleSource source) {
+  const char* const what = tokenCount == 2 ? tokens[1] : "";
+  const bool previous = std::strcmp(what, "prev") == 0, clear = std::strcmp(what, "clear") == 0, save = std::strcmp(what, "save") == 0;
+  if (tokenCount > 2 || (tokenCount == 2 && !previous && !clear && !save)) { rejectCommand("use: log [prev|clear|save]"); return; }
+  if (!clear && !save) { startLogDump(previous, source == ConsoleSource::Ble); return; }
+  const char* result = "refused (output active)";
+  if (systemQuiet() && allOutputsReleased()) {
+    if (clear) result = eventLog.clear() ? "ok" : "FAILED";
+    else result = !eventLog.dirty ? "unchanged" : (eventLog.save(millis()) ? "ok" : "FAILED");
+  }
+  Console.printf("LOG %s: %s\n", what, result);
+}
+
 void handleStop(char* const* tokens, const size_t tokenCount) {
   if (tokenCount != 2) {
     rejectCommand("use: stop left|right|arm|all");
     return;
   }
   if (std::strcmp(tokens[1], "all") == 0) {
-    if (stopAll("command")) Console.println("STOP all acknowledged");
+    if (stopAll("command", evlog::Stop)) Console.println("STOP all acknowledged");
     else Console.println("STOP all FAILED; reset required");
     return;
   }
@@ -926,7 +1257,7 @@ void handleStop(char* const* tokens, const size_t tokenCount) {
   }
   if (motor->stop() && !ledcFailureLatched) Console.printf("STOP %s acknowledged\n", tokens[1]);
   else {
-    stopAll("LEDC stop failure");
+    stopAll("LEDC stop failure", evlog::FaultStop);
     Console.printf("STOP %s FAILED; reset required\n", tokens[1]);
   }
 }
@@ -934,26 +1265,31 @@ void handleStop(char* const* tokens, const size_t tokenCount) {
 bool actuatorStartAllowed() {
 #ifdef MINI_SKIDI_BLE_CONSOLE
   if (monitorRequested != monitorActive) {
+    guardReason = evlog::Monitor;
     rejectCommand("monitor mode transition pending");
     return false;
   }
 #endif
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
     stopAll("WiFi disconnected");
+    guardReason = evlog::WiFiLost;
     rejectCommand("WiFi link changed; wait for console recovery");
     return false;
   }
   if (ledcFailureLatched) {
-    stopAll("latched LEDC failure");
+    stopAll("latched LEDC failure", evlog::FaultStop);
+    guardReason = evlog::Ledc;
     rejectCommand("LEDC failure latched; reset required");
     return false;
   }
   if (otaInProgress) {
+    guardReason = evlog::Ota;
     rejectCommand("actuator commands are disabled during OTA");
     return false;
   }
   if (faultObservedThisLoop || faultPending() || digitalRead(smoke::PIN_ARM_FAULT) == LOW) {
-    stopAll("DRV8833 fault active");
+    stopAll("DRV8833 fault active", evlog::FaultStop);
+    guardReason = evlog::Fault;
     rejectCommand("DRV8833 fault is active LOW");
     return false;
   }
@@ -979,7 +1315,7 @@ bool parseDirection(const char* token, const bool isArm, Direction& direction) {
 void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   if (!actuatorStartAllowed()) return;
   if (anyServoActive() && !releaseJoggingServosForMotor()) {
-    if (ledcFailureLatched) stopAll("servo release failure");
+    if (ledcFailureLatched) stopAll("servo release failure", evlog::FaultStop);
     else rejectCommand("release servo signal before DC motor commands");
     return;
   }
@@ -1032,7 +1368,7 @@ void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   const uint8_t duty = static_cast<uint8_t>(
       (dutyPercent * smoke::PWM_MAX_DUTY) / 100U);
   if (motor->start(direction, duty, durationMs, millis()) && fromBle) bleMotionActive = true;
-  if (ledcFailureLatched) stopAll("LEDC start failure");
+  if (ledcFailureLatched) stopAll("LEDC start failure", evlog::FaultStop);
 }
 
 // Hardware probe. Holds the active input at a static digital level so a hand
@@ -1042,7 +1378,7 @@ void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
 void handleLevel(char* const* tokens, const size_t tokenCount) {
   if (!actuatorStartAllowed()) return;
   if (anyServoActive() && !releaseJoggingServosForMotor()) {
-    if (ledcFailureLatched) stopAll("servo release failure");
+    if (ledcFailureLatched) stopAll("servo release failure", evlog::FaultStop);
     else rejectCommand("release servo signal before DC motor commands");
     return;
   }
@@ -1064,7 +1400,7 @@ void handleLevel(char* const* tokens, const size_t tokenCount) {
     return;
   }
   motor->start(direction, smoke::PWM_MAX_DUTY, durationMs, millis(), true);
-  if (ledcFailureLatched) stopAll("level start failure");
+  if (ledcFailureLatched) stopAll("level start failure", evlog::FaultStop);
 }
 
 InteractiveServo* selectServo(const char* name) {
@@ -1076,8 +1412,10 @@ void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
   InteractiveServo* servo = selectServo(tokens[1]);
   if (servo == nullptr) { rejectCommand("unknown servo"); return; }
   if (std::strcmp(tokens[2], "off") == 0) {
-    if (servo->stop() && !ledcFailureLatched) Console.printf("SERVO %s: signal off acknowledged\n", tokens[1]);
-    else { stopAll("servo release failure"); Console.println("SERVO release FAILED; reset required"); }
+    bool released;
+    { CauseScope cause(evlog::Off); released = servo->stop(); }
+    if (released && !ledcFailureLatched) Console.printf("SERVO %s: signal off acknowledged\n", tokens[1]);
+    else { stopAll("servo release failure", evlog::FaultStop); Console.println("SERVO release FAILED; reset required"); }
     return;
   }
   if (!actuatorStartAllowed()) return;
@@ -1092,7 +1430,7 @@ void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
   }
   const uint32_t signalDurationMs = fromBle ? ble_console::MotionLimitMs : smoke::SERVO_SIGNAL_DURATION_MS;
   if (servo->start(static_cast<uint8_t>(angle), millis(), signalDurationMs) && fromBle) bleMotionActive = true;
-  if (ledcFailureLatched) stopAll("servo start failure");
+  if (ledcFailureLatched) stopAll("servo start failure", evlog::FaultStop);
 }
 
 // servocal <bucket|fork> min|max|reset: keeps the current estimated angle (pulled inward by
@@ -1126,7 +1464,7 @@ void handleServoCal(char* const* tokens, const size_t tokenCount) {
     saved = persistServoLimits(*servo, false);
     Console.printf("CAL %s %s=%d%s\n", servo->name(), tokens[2], static_cast<int>(value), saved ? "" : " (not saved)");
   }
-  if (ledcFailureLatched) stopAll("servo calibration failure");
+  if (ledcFailureLatched) stopAll("servo calibration failure", evlog::FaultStop);
 }
 
 bool parseSignedPercent(const char* token, int& value) {
@@ -1143,22 +1481,37 @@ bool parseSignedPercent(const char* token, int& value) {
 // A 0% value holds an engaged servo; a released servo is not engaged by 0%, so jogging
 // one axis never makes the other one swing to its start estimate.
 void handleServoJog(char* const* tokens, const size_t tokenCount, const bool fromBle) {
-  if (tokenCount != 3) { rejectCommand("use: servojog <bucket> <fork> (-100..100)"); return; }
   int bucketPercent = 0, forkPercent = 0;
+  auto refuse = [&](const uint8_t reason) {
+    logEvent(evlog::JogRej, reason, static_cast<int16_t>(bucketPercent), static_cast<int16_t>(forkPercent));
+  };
+  if (tokenCount != 3) { refuse(evlog::Argc); rejectCommand("use: servojog <bucket> <fork> (-100..100)"); return; }
   if (!parseSignedPercent(tokens[1], bucketPercent) || !parseSignedPercent(tokens[2], forkPercent)) {
+    bucketPercent = forkPercent = 0;
+    refuse(evlog::Value);
     rejectCommand("servojog values must be integers from -100 to 100");
     return;
   }
-  if (!actuatorStartAllowed()) return;
-  if (anyMotorActive()) { rejectCommand("release active DC motor before servojog"); return; }
+  if (!actuatorStartAllowed()) { refuse(guardReason); return; }
+  if (anyMotorActive()) { refuse(evlog::Motor); rejectCommand("release active DC motor before servojog"); return; }
   if ((bucketServo.isActive() && !bucketServo.isJogging()) || (forkServo.isActive() && !forkServo.isJogging())) {
+    refuse(evlog::Busy);
     rejectCommand("servo busy with a servo command; release it before servojog");
     return;
   }
   const uint32_t nowMs = millis();
+  uint8_t queueWaitMs = evlog::NotBle;
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  if (fromBle) queueWaitMs = eventLog.noteInbox(ble_console::inboxCounters());
+#endif
+  const int16_t gap = eventLog.jogGap(nowMs);
+  if (eventLog.jogWorthLogging(bucketPercent, forkPercent, gap)) {
+    logEvent(evlog::Jog, queueWaitMs, static_cast<int16_t>(bucketPercent * 256 + (forkPercent & 0xff)), gap);
+  }
+  eventLog.jogSummary(nowMs, static_cast<uint16_t>(gap));
   if (bucketPercent != 0 || bucketServo.isActive()) bucketServo.jog(bucketPercent, nowMs);
   if (forkPercent != 0 || forkServo.isActive()) forkServo.jog(forkPercent, nowMs);
-  if (ledcFailureLatched) { stopAll("servo jog failure"); return; }
+  if (ledcFailureLatched) { refuse(evlog::Fail); stopAll("servo jog failure", evlog::FaultStop); return; }
   if (fromBle && anyServoActive()) bleMotionActive = true;
 }
 
@@ -1193,6 +1546,7 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
       const bool enable = std::strcmp(tokens[1], "on") == 0;
       if (monitorRequested && !enable) monitorStopAttemptedAtMs = millis() - MonitorStopRetryMs;
       monitorRequested = enable;
+      CauseScope cause(evlog::MonitorMode);
       if (bucketServo.isJogging()) bucketServo.stop();  // A transition never waits for a jog hold.
       if (forkServo.isJogging()) forkServo.stop();
       Console.printf("Monitor requested: %s\n", monitorRequested ? "on" : "off");
@@ -1219,7 +1573,14 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
     printHelp();
     return;
   }
+  if (std::strcmp(tokens[0], "log") == 0) {
+    handleLog(tokens, tokenCount, source);
+    return;
+  }
   if (std::strcmp(tokens[0], "stop") == 0) {
+    if (tokenCount == 2 && std::strcmp(tokens[1], "all") == 0) {
+      logEvent(evlog::StopAll, static_cast<uint8_t>(source), static_cast<int16_t>((anyServoActive() ? 1 : 0) | (anyMotorActive() ? 2 : 0)));
+    }
     handleStop(tokens, tokenCount);
     return;
   }
@@ -1299,6 +1660,9 @@ void serviceBle() {
   serviceSafety();
   if (ble_console::commandAllowed(command.session)) {
     handleCommand(command.text, ConsoleSource::Ble);
+  } else {
+    ++eventLog.cmdDrops;
+    logEvent(evlog::CmdDrop, 1);
   }
 }
 #endif
@@ -1504,7 +1868,7 @@ void serviceSafety() {
     char stopCommand[] = "stop all";
     handleCommand(stopCommand, ConsoleSource::Ble);
   } else if (bleStop == ble_console::Stop::LinkLost && bleMotionActive) {
-    stopAll("BLE disconnected");
+    stopAll("BLE disconnected", evlog::LinkLost);
   }
 #endif
   if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
@@ -1517,7 +1881,7 @@ void serviceSafety() {
   bool faultStopOk = true;
   if (faultIrq || faultLow) {
     faultObservedThisLoop = true;
-    faultStopOk = stopAll("DRV8833 fault observed");
+    faultStopOk = stopAll("DRV8833 fault observed", evlog::FaultStop);
   }
   if (newFault) { ++observedFaultEvents; lastFaultEventAtMs = millis(); }
   if (!faultLevelKnown || faultLow != lastFaultLow || faultIrq) {
@@ -1529,7 +1893,7 @@ void serviceSafety() {
   }
   faultLevelKnown = true; lastFaultLow = faultLow;
   if (ledcFailureLatched) {
-    stopAll("latched LEDC failure");
+    stopAll("latched LEDC failure", evlog::FaultStop);
     return;
   }
   const uint32_t nowMs = millis();
@@ -1538,7 +1902,7 @@ void serviceSafety() {
   const bool armOk = armMotor.update(nowMs);
   const bool bucketOk = bucketServo.update(nowMs);
   const bool forkOk = forkServo.update(nowMs);
-  if (!leftOk || !rightOk || !armOk || !bucketOk || !forkOk) stopAll("runtime LEDC failure");
+  if (!leftOk || !rightOk || !armOk || !bucketOk || !forkOk) stopAll("runtime LEDC failure", evlog::FaultStop);
   if (allOutputsReleased()) bleMotionActive = false;
 }
 
@@ -1551,6 +1915,7 @@ void setup() {
   bucketServo.beginSafe();
   forkServo.beginSafe();
   loadServoLimits();
+  eventLog.begin();
 
   Serial.begin(smoke::SERIAL_BAUD);
   Serial.setTxTimeoutMs(1);
@@ -1586,6 +1951,7 @@ void setup() {
 }
 
 void loop() {
+  eventLog.loopEntered(millis(), !allOutputsReleased());  // OTA flash writes stall the loop legitimately.
   Diagnostics.loopEntered();
   faultObservedThisLoop = false;
   serviceSafety();
@@ -1593,6 +1959,7 @@ void loop() {
   serviceSafety();
 #ifdef MINI_SKIDI_BLE_CONSOLE
   serviceBle();
+  eventLog.pollLink(millis());
 #endif
   if (wirelessReady) serviceTelnet();
   serviceSafety();
@@ -1601,7 +1968,9 @@ void loop() {
     ble_console::pump();
 #endif
     serviceNetwork();
+    eventLog.service(millis(), systemQuiet());
   }
+  serviceLogDump(millis());
   Console.flush();
   Diagnostics.pump();
   if (allOutputsReleased()) delay(1);  // Yield between idle polls on battery.

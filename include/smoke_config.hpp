@@ -128,6 +128,21 @@ constexpr uint8_t FORK_JOG_START_ANGLE = 45;
 constexpr uint8_t SERVO_CAL_MARGIN_DEG = 2;
 constexpr uint8_t SERVO_CAL_MIN_SPAN_DEG = 10;
 
+// Event log (see SMOKE_TEST.md, `log`): a RAM ring of 10-byte records, readable with `log` over USB.
+// The newest SERVO_LOG_PERSIST_EVENTS are copied to flash (NVS namespace "skidilog") only while every
+// output is released and no event was logged for SERVO_LOG_SAVE_QUIET_MS; never while a servo/motor
+// is active. Loop gaps are logged only while an output is engaged.
+constexpr uint16_t SERVO_LOG_RING_EVENTS = 256;
+constexpr uint8_t SERVO_LOG_PERSIST_EVENTS = 192;  // Old + new blob (about 1.9 KB each) fit one 4 KB NVS page; 256 would need a free page per save.
+constexpr uint16_t SERVO_LOG_SAVE_QUIET_MS = 2000;
+constexpr uint16_t SERVO_LOG_SAVE_MIN_INTERVAL_MS = 10000;
+constexpr uint16_t SERVO_LOG_LOOP_GAP_MS = 25;
+constexpr uint16_t SERVO_LOG_LINE_INTERVAL_MS = 3;      // `log` output pacing: one line, USB/TCP
+constexpr uint16_t SERVO_LOG_BLE_LINE_INTERVAL_MS = 8;  // ... and when requested over BLE (slow TX drain)
+
+static_assert(SERVO_LOG_RING_EVENTS >= 200 && SERVO_LOG_RING_EVENTS <= 1024);
+static_assert(SERVO_LOG_PERSIST_EVENTS >= 16 && SERVO_LOG_PERSIST_EVENTS <= SERVO_LOG_RING_EVENTS);
+
 static_assert(BUCKET_MIN_ANGLE < BUCKET_MAX_ANGLE && BUCKET_MAX_ANGLE <= 180);
 static_assert(FORK_MIN_ANGLE < FORK_MAX_ANGLE && FORK_MAX_ANGLE <= 180);
 static_assert(BUCKET_MIN_PULSE_US > 0 && BUCKET_MIN_PULSE_US < BUCKET_MAX_PULSE_US && BUCKET_MAX_PULSE_US < 1000000U / SERVO_FREQUENCY_HZ);

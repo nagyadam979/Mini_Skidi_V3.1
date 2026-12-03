@@ -25,7 +25,8 @@ Ellenőrzi a sorvégeket, hibás bemenetet, szervóimpulzusokat és kölcsönös
 rámpát, timeoutot, ismételt parancsokat,
 időszámláló-túlcsordulást, faultot, LEDC-hibákat, a `level` statikus szintpróbát,
 a pad-visszaolvasást, a WiFi/OTA/TCP kezelési sorrendet, valamint a BLE-s impulzuskorlátot,
-a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását. A BLE-s
+a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását, valamint az eseménynaplót
+(gyűrű, flash-mentés csak nyugalomban, `log prev/clear/save`, hibás blob figyelmen kívül hagyása). A BLE-s
 firmware buildjében a monitor mód indítása, leállítása és az OTA-val való kölcsönös kizárás is fut.
 Az ideiglenes fordítási fájlokat automatikusan eltávolítja. A build és a hostteszt
 nem igazolja a bekötést, a fizikai PWM-jelet, a nyomatékot vagy a hardver mozgását;
@@ -63,6 +64,10 @@ stop arm
 stop all
 status
 help
+log
+log prev
+log clear
+log save
 ```
 
 | Motor | Alapérték | Maximum |
@@ -251,6 +256,104 @@ a 0–180° parancs most a teljes 1000–2000 µs skálát használja. A szoftve
 nem bizonyít ugyanekkora fizikai elfordulást: a konkrét szervó és mechanika
 végállásai továbbra is mérés alapján kalibrálandók.
 A fault, TCP/WiFi-szakadás, OTA és LEDC-hibaretesz a szervókra is érvényes.
+
+### Eseménynapló: `log`
+
+A firmware egy kis eseménynaplót vezet arról, mi történt a `servojog`-gal: megérkezett-e a
+parancs, mennyi idő telt el két parancs között, mikor kapcsolt be, állt le vagy szabadult el a
+szervó, és miért. A napló célja a szaggatott mozgás, a „nem áll meg elengedésre” és a „nem indul,
+majd hirtelen nagyot fordul” hibák okának kinyomozása. A napló **nem változtat a mozgáson**; a
+`status` kimenete változatlan, a naplózás és a flash-írás semmit nem nyomtat magától.
+
+```text
+log              a RAM-gyűrű kiírása időrendben (a legrégebbitől az újig)
+log prev         az előző indítás elmentett naplója
+log clear        a gyűrű, az előző-indítás másolat és a flash-ben tárolt napló törlése
+log save         azonnali mentés flash-be
+```
+
+Egy sor: `LOG  12345 ms  JOGCMD b=40 f=0 gap=103 ms q=4`. Az `ms` az indulás óta eltelt
+idő (32 bites `millis()`, kb. 49 naponként fordul át). A kiírás fejléce:
+`LOG header ring=256 events=<összes> lost=<felülírt> boot=<indításszám> saves=<mentések> fails=<sikertelen mentések>`,
+a vége `LOG end`. A `log prev` fejléce `LOG prev ring=192 ...`; ott a `saves` és a `fails` az
+**aktuális** indítás mentéseinek száma. A `log clear` és a `log save` egy sort ír:
+`LOG save: ok|unchanged|FAILED|refused (output active)`.
+
+**Kiírás üteme.** A kiírás soronként halad a főciklusban, és csak akkor ír új sort, ha a
+konzolpuffer teljesen kiürült (USB/TCP: legalább 3 ms, BLE-ről kért kiírás: legalább 8 ms
+sorok között). Így a konzol 4096 bájtos puffere és a lassú BLE-értesítés nem csordul túl,
+és nem vész el sor. Kiírás közben a szervóvezérlés és a biztonsági ellenőrzés normálisan fut.
+A kiírt sorok (mint minden konzolkimenet) a UDP-diagnosztikába is bekerülnek.
+
+**Gyűrű.** 256 db 10 bájtos rekord (`u32 ms, u8 kód, u8 tag, i16 a, i16 b`), RAM-ban
+(`SERVO_LOG_RING_EVENTS`). A legrégebbi felülíródik; a fejléc `lost` mezője számolja. A `JOGCMD` **ritkítva** kerül
+a naplóba (lásd lent), így folyamatos `servojog` mellett átlagosan 1–3 esemény/s keletkezik,
+és a 192 elmentett rekord több perces munkamenetet fed le.
+
+**Flash-mentés** (Preferences, névtér `skidilog`, kulcs `log`): a legfrissebb **192** rekord
+egyetlen `putBytes` blobként (1936 bájt), 16 bájtos fejléccel (azonosító, verzió, darabszám,
+indításszám, összes esemény, FNV-1a ellenőrzőösszeg). A 192 szándékos: az NVS-partíció 20 KB
+(5 lap, ebből 4 használható), és a régi + új blob együtt még elfér egyetlen 4 KB-os lapon;
+a 256 rekord (2,6 KB) mentésenként egy teljesen szabad lapot kívánna, és a BLE-kötések meg
+a PHY-kalibráció mellett ez nem biztonságos. **Hardveren nem mértem**; ha a `fails=` nő, csökkentsd a
+`SERVO_LOG_PERSIST_EVENTS` értékét. Sikertelen írás nem bontja meg a korábbi blobot. Írás **csak akkor** történik, ha egyszerre igaz: se DC-motor, se szervó nem aktív
+(és nincs OTA), az utolsó esemény óta legalább 2000 ms telt el, a napló módosult a legutóbbi
+mentés óta, és az előző mentés óta legalább 10 s eltelt (ez utóbbi korlátozza a flash-kopást és a
+sikertelen mentések ismétlését). Aktív kimenet mellett soha nem ír, a `log save` és a `log clear`
+ilyenkor `refused (output active)` választ ad. Változatlan blobot nem ír újra
+(`LOG save: unchanged`). Indításkor a firmware az előző blobot egy külön „előző indítás”
+pufferbe tölti (ellenőrzi az azonosítót, a verziót, a hosszt és az ellenőrzőösszeget; hibás vagy
+ismeretlen tartalmat figyelmen kívül hagy), és `PWR` meg `BOOT` eseményt naplóz. **Védelem:** ha
+egy előző blob betöltődött, az új indítás addig nem ír automatikusan flash-be, amíg nem történt benne
+valódi munka (`servojog`, szervó-bekapcsolás); így az USB-re dugás, vagy a soros monitor
+indította újraindítások nem írják felül az előző munkamenetet. A `log save` ezt szándékosan
+felülbírálja, a `log clear` feloldja. Az indításszám a blob fejlécében él: csak
+azokat az indításokat számolja, amelyeknek a naplója mentésre került, és a `log clear` után
+1-ről indul.
+
+**Eseménykódok** (a kiírásban látható szöveg, és a rekord mezői):
+
+| Kód | Kiírás | Mezők |
+|---|---|---|
+| 1 | `BOOT boot=N prev=K` | tag = `esp_reset_reason`, a = indításszám, b = az előző blobból betöltött rekordok |
+| 2 | `JOGCMD b=B f=F gap=G ms q=Q` | **ritkítva**: csak az első parancs, bármelyik tengelyen ≥ 5 százalékpontos változás az utoljára naplózotthoz képest, a feldolgozott parancsok közti > 150 ms, vagy az első `0 0` parancs (a további `0 0` keepalive nem); a = kanál%·256 + villa% (alsó bájt), b = a két feldolgozott `servojog` közti idő (ms, 65535-nél telít; az indulás utáni első 65535), tag = a parancs sorban-állási ideje ms-ban (BLE, 254-nél telít), 255 = nem BLE |
+| 3 | `JOGREJ why=W b=B f=F` | elutasított `servojog`; tag = ok (lent), a/b = a kért kanál/villa % |
+| 4 | `ENGAGE bucket\|fork est=D.D` | a szervó bekapcsolt; a = becsült szög ×10 |
+| 5 | `RELEASE <szervó> <ok> est=D.D` | a jog-szervó elengedése; tag = szervó + ok·2 |
+| 6 | `DUTY <szervó> writes=N maxstep=M` | az elengedéskor: a = a jog alatti LEDC-duty írások száma, b = a legnagyobb duty-ugrás |
+| 7 | `DEADMAN <szervó> held=P% since=S ms` | a sebességtartás lejárt (500 ms parancs nélkül); a = a tartott %, b = idő az utolsó parancs óta |
+| 8 | `LIMIT <szervó> min\|max est=D.D` | végállás elérése (csak a belépéskor, nem minden ciklusban) |
+| 9 | `RATE0 <szervó> est=D.D since=S ms` | a lassuló sebesség nullára ért |
+| 10 | `LINK auth=A itvl=I us sup=S ms` | BLE-kapcsolat vagy -paraméter változása; tag = kapcsolt + hitelesített·2, a = kapcsolati intervallum (1,25 ms egység), b = felügyeleti időkorlát (10 ms egység) |
+| 11 | `LINK down reason=R` | BLE lekapcsolódás, a = a lekapcsolódás oka |
+| 12 | `STOPALL <usb\|tcp\|ble> active=F` | `stop all`; tag = forrás, a = jelzők (1 = szervó aktív, 2 = DC-motor aktív) |
+| 13 | `LOOPGAP N ms` | a főciklus két körének távolsága 25 ms fölött, **csak aktív kimenet mellett** |
+| 14 | `BLEDROP in=I refused=R late=L` | az előző BLE-`servojog` óta: I elfogadott parancs, R visszautasított (foglalt egyhelyes bejövő sor vagy függő STOP), L eldobott (200 ms-nál régebbi, vagy nem hitelesített) |
+| 15 | `CMDDROP` | a parancs a feldolgozás előtt elavult munkamenethez tartozott |
+| 16 | `JOGSUM N cmds gap min=A max=B ms` | másodpercenkénti összegzés aktív `servojog` mellett (a nem naplózott parancsokat is számolja): a = parancsok száma, tag = legkisebb, b = legnagyobb köz (ms); az elengedés előtt is kiírja a félkész ablakot |
+| 17 | `PWR <ok>` | indításkor, a tápellátás/újraindítás oka: `poweron`, `usb`, `sw`, `panic`, `BROWNOUT` (tápprobléma!), `int_wdt`, `task_wdt`, … |
+
+`JOGREJ` okok: 1 hibás darabszám, 2 hibás érték, 3 monitor mód átmenet, 4 WiFi-szakadás,
+5 LEDC-hiba, 6 OTA, 7 DRV8833 fault, 8 DC-motor aktív, 9 szervó mással foglalt, 10 a jog
+indítása sikertelen. `RELEASE` okok: `idle` (3000 ms parancs nélkül), `stopall`, `link` (BLE
+lekapcsolódás), `servooff` (`servo ... off`), `monitor` (monitor mód), `fault` (fault vagy LEDC-hiba),
+`motor` (DC-motor átvette), `other` (pl. WiFi-szakadás).
+
+**Panel/akku mellett (USB nélkül) használva:** végezd a mozgatást, hagyd nyugalomban legalább 2–3 s-ig
+(ekkor menti a napló a flash-be; mozgás közben **nem ír**, így az utolsó, nyugalom előtti események
+villanyvesztésnél elveszhetnek), kapcsold le a táplálást, majd USB-n indítsd újra, és olvasd ki:
+`log prev`. Ha a `PWR` sor `BROWNOUT`, a tápellátás volt a baj.
+
+**Gyors olvasat.** Szaggatás: a `JOGSUM` sorokban `max` jóval 100 ms fölött, a `JOGCMD` sorokban `gap` jóval 100 ms fölött, vagy `q` nagy (a
+parancs sokat várt), vagy `BLEDROP` `refused`/`late` nem nulla, `LOOPGAP` sorok. „Nem áll meg”:
+nincs `DEADMAN`/`RATE0`/`RELEASE` a parancsok megszűnése után, vagy a `RELEASE` `link`/`stopall`
+helyett `idle`. „Nem indul, aztán nagyot fordul”: `JOGREJ`, `BLEDROP` vagy nagy `gap` a nyomás
+elején, majd egy nagy `DUTY maxstep`.
+
+**Korlátok.** A `diagnostics.hpp` UDP-számlálói (rejected/overwritten/replay_lost/send_drops)
+nem kerülnek a naplóba. A BLE-sor elavulási küszöbe (`Inbox::MaxAgeMs` = 200 ms) a `q` és a
+`BLEDROP late` mezőből látható, de a napló nem módosítja. Az 5 ms-nál sűrűbb BLE-paraméterváltás
+összevonódhat. Az `enqueued`-ből számolt `in` a BLE-parancsokat számolja, nem csak a `servojog`-ot.
 
 ## Telefonos BLE
 

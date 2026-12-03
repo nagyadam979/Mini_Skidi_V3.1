@@ -320,6 +320,13 @@ Status status() {
   return result;
 }
 
+InboxCounters inboxCounters() {
+  portENTER_CRITICAL(&stateMux);
+  const InboxCounters result = inbox.counters();
+  portEXIT_CRITICAL(&stateMux);
+  return result;
+}
+
 Stop takeStop() {
   portENTER_CRITICAL(&stateMux);
   const Stop result = inbox.takeStop();

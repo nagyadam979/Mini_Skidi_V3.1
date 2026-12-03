@@ -15,6 +15,15 @@ struct Command {
 
 enum class Stop { None, Requested, LinkLost };
 
+// Read-only delivery counters of the inbox (event log evidence); they never influence behaviour.
+// enqueued: commands the host task stored; busy: refused because one was already pending;
+// stopBlocked: refused while a stop was pending; stale: pending command older than MaxAgeMs when
+// the loop took it; unauth: pending command discarded because the link was not authenticated;
+// lastAgeMs: queue wait of the command the loop took last.
+struct InboxCounters {
+  uint32_t enqueued, busy, stopBlocked, stale, unauth, lastAgeMs;
+};
+
 // Callers serialize access to the inbox on the BLE host and firmware tasks.
 class Inbox {
  public:
@@ -33,7 +42,11 @@ class Inbox {
   }
 
   bool enqueue(Command command, uint32_t nowMs) {
-    if (queued_ || stop_ != Stop::None) return false;
+    if (queued_ || stop_ != Stop::None) {
+      ++(stop_ != Stop::None ? counters_.stopBlocked : counters_.busy);
+      return false;
+    }
+    ++counters_.enqueued;
     command.session = session_;
     pending_ = command;
     queuedAtMs_ = nowMs;
@@ -53,12 +66,19 @@ class Inbox {
   }
 
   bool take(Command& command, uint32_t nowMs, bool authorized) {
-    const bool ready = queued_ && authorized && stop_ == Stop::None &&
-                       nowMs - queuedAtMs_ <= MaxAgeMs;
-    if (ready) command = pending_;
+    const uint32_t age = nowMs - queuedAtMs_;
+    const bool ready = queued_ && authorized && stop_ == Stop::None && age <= MaxAgeMs;
+    if (ready) {
+      command = pending_;
+      counters_.lastAgeMs = age;
+    } else if (queued_ && stop_ == Stop::None) {
+      ++(authorized ? counters_.stale : counters_.unauth);
+    }
     queued_ = false;
     return ready;
   }
+
+  const InboxCounters& counters() const { return counters_; }
 
   bool canRun(uint32_t commandSession) const {
     return commandSession == session_ && stop_ == Stop::None;
@@ -66,6 +86,7 @@ class Inbox {
 
  private:
   Command pending_{};
+  InboxCounters counters_{};
   uint32_t session_ = 0, queuedAtMs_ = 0;
   bool queued_ = false;
   Stop stop_ = Stop::None;
@@ -120,6 +141,7 @@ struct Status {
 bool begin();
 uint32_t passkey();
 Status status();
+InboxCounters inboxCounters();
 Stop takeStop();
 bool takeCommand(Command& command);
 bool commandAllowed(uint32_t session);
