@@ -727,7 +727,7 @@ void servoJogTests() {
   for (int i = 0; i < 60; ++i) { ++clockMs; serviceSafety(); }  // 1% moves <0.1 deg: same duty, no write.
   assert(!ledcFailureLatched && bucketServo.isJogging());
   command("servojog 100 0");
-  for (int i = 0; i < 100; ++i) { ++clockMs; serviceSafety(); }  // 100% eases up and crosses 3 counts (~75 ms): write fails.
+  for (int i = 0; i < 400; ++i) { ++clockMs; serviceSafety(); }  // 100% eases up and crosses the step threshold: write fails.
   assert(ledcFailureLatched); stopped();
   reset(); command("servojog 50 0"); failDetach = true; command("servo bucket off");
   assert(ledcFailureLatched && !allOutputsReleased());
@@ -746,7 +746,7 @@ std::string cal(const char* text);
 
 void servoJogEasingTests() {
   static_assert(smoke::SERVO_JOG_MAX_DPS == 60 && smoke::SERVO_JOG_ACCEL_DPS2 == 240 &&
-                smoke::SERVO_JOG_MIN_STEP_COUNTS == 3 && smoke::SERVO_JOG_HOLD_MS == 500 &&
+                smoke::SERVO_JOG_MIN_STEP_COUNTS == 16 && smoke::SERVO_JOG_HOLD_MS == 500 &&
                 smoke::SERVO_JOG_IDLE_RELEASE_MS == 3000, "expected values assume the default constants");
   auto est = [] { return static_cast<long>(bucketServo.estimateMdeg()); };
   auto pwmWrites = [] { unsigned n = 0; for (const auto& event : electricalEvents) n += event == "pwm"; return n; };
@@ -829,10 +829,10 @@ void servoJogEasingTests() {
   {
     unsigned writes = 0;
     for (size_t t = 1; t < d.size(); ++t) {
-      if (d[t] != d[t - 1]) { ++writes; assert(std::abs(d[t] - d[t - 1]) >= 3); }
-      assert(std::abs(d[t] - dutyFor(e[t])) < 3 + 1);
+      if (d[t] != d[t - 1]) { ++writes; assert(std::abs(d[t] - d[t - 1]) >= static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS)); }
+      assert(std::abs(d[t] - dutyFor(e[t])) < static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS) + 1);
     }
-    assert(pwmWrites() == writes && writes >= 6 && writes <= 12);  // 3 deg/s = 13.6 counts/s: ~9 writes, not ~27.
+    assert(pwmWrites() == writes && writes >= 1 && writes <= 3);  // 3 deg/s = 13.6 counts/s: ~1-2 writes of 16 counts.
   }
   run(nullptr, 1000);  // Deadman, eased stop: the exact value is written.
   assert(pinDuty[20] == dutyFor(est()));
@@ -868,7 +868,7 @@ void servoJogEasingTests() {
   assert(pwmWrites() == 0 && attachCalls == 0 && est() == heldEstimate && pinDuty[20] == heldDuty);
   d.assign(1, heldDuty); e.assign(1, heldEstimate);
   run("servojog -100 0", 300);
-  for (size_t t = 1; t < d.size(); ++t) assert(std::abs(d[t] - d[t - 1]) <= 3 + 1); // Small continuous steps.
+  for (size_t t = 1; t < d.size(); ++t) assert(std::abs(d[t] - d[t - 1]) <= static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS) + 1); // Steps no larger than the threshold.
   assert(e.back() == heldEstimate - 10500);  // From rest: 7.5 deg while easing up (250 ms) + 3 deg at 60 deg/s.
   assert(bucketServo.isJogging() && attachCalls == 0);
 
