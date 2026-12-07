@@ -25,10 +25,10 @@ function render() {
   disconnectButton.disabled = phase !== "ready";
   stopButton.disabled = phase !== "ready" || pending?.kind === "stop";
   statusButton.disabled = phase !== "ready" || Boolean(pending) || motionBusy();
-  for (const group of motionGroups) group.disabled = phase !== "ready" || Boolean(pending) || motorHeld() || Boolean(driveJog?.active);
-  const servoDisabled = phase !== "ready" || Boolean(pending) || motorHeld() || Boolean(driveJog?.active);
+  for (const group of motionGroups) group.disabled = phase !== "ready" || Boolean(pending);
+  const servoDisabled = phase !== "ready" || Boolean(pending);
   for (const name of servos) servoSticks[name].track.setAttribute("aria-disabled", String(servoDisabled));
-  const motorDisabled = phase !== "ready" || Boolean(pending) || servoHeld() || Boolean(servoJog?.active);
+  const motorDisabled = phase !== "ready" || Boolean(pending);
   drive.track.setAttribute("aria-disabled", String(motorDisabled));
   arm.track.setAttribute("aria-disabled", String(motorDisabled));
   if ((phase !== "ready" || pending) && (servoHeld() || motorHeld())) releaseAll();
@@ -67,11 +67,11 @@ function renderSticks() {
 }
 function updateServoJog() { const { rates } = renderSticks(); servoJog?.set(rates.bucket, rates.fork); render(); }
 function updateDriveJog() { const { motors } = renderSticks(); driveJog?.set(motors.left, motors.right, motors.arm); render(); }
-function releaseAll() {
+function releaseAll({ sendZeros = true } = {}) {
   for (const name of servos) { servoSticks[name].pointer = undefined; servoSticks[name].position = 0; }
   drive.pointer = undefined; drive.x = drive.y = 0;
   arm.pointer = undefined; arm.position = 0;
-  servoJog?.set(0, 0); driveJog?.set(0, 0, 0);
+  if (sendZeros) { servoJog?.set(0, 0); driveJog?.set(0, 0, 0); }
   renderSticks();
 }
 function receiveServoLine(line) {
@@ -134,7 +134,7 @@ async function send(command, kind) {
   if (phase !== "ready" || pending || (kind !== "stop" && motionBusy())) return;
   const active = session, operation = { kind }; pending = operation;
   setFeedback({ status: "Állapot lekérve, várakozás az ESP válaszára…", motion: "Próbamozgás kérése…", stop: "STOP kérése…" }[kind]);
-  if (kind === "stop") releaseAll();
+  if (kind === "stop") releaseAll({ sendZeros: false });
   render();
   operation.timer = setTimeout(() => {
     if (pending !== operation) return;
@@ -159,7 +159,7 @@ function moveServo(name, event) {
 for (const name of servos) {
   const stick = servoSticks[name];
   stick.track.addEventListener("pointerdown", (event) => {
-    if (phase !== "ready" || pending || motorHeld() || driveJog?.active || stick.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
+    if (phase !== "ready" || pending || stick.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
     event.preventDefault(); stick.pointer = event.pointerId;
     try { stick.track.setPointerCapture(event.pointerId); } catch {}
     moveServo(name, event);
@@ -171,7 +171,7 @@ for (const name of servos) {
   });
 }
 drive.track.addEventListener("pointerdown", (event) => {
-  if (phase !== "ready" || pending || servoHeld() || servoJog?.active || drive.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
+  if (phase !== "ready" || pending || drive.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
   event.preventDefault(); drive.pointer = event.pointerId;
   try { drive.track.setPointerCapture(event.pointerId); } catch {}
   moveDrive(event);
@@ -190,7 +190,7 @@ for (const nameEvent of ["pointerup", "pointercancel", "lostpointercapture"]) {
   arm.track.addEventListener(nameEvent, (event) => { if (event.pointerId === arm.pointer) { arm.pointer = undefined; arm.position = 0; updateDriveJog(); } });
 }
 arm.track.addEventListener("pointerdown", (event) => {
-  if (phase !== "ready" || pending || servoHeld() || servoJog?.active || arm.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
+  if (phase !== "ready" || pending || arm.pointer !== undefined || (event.pointerType === "mouse" && event.button !== 0)) return;
   event.preventDefault(); arm.pointer = event.pointerId;
   try { arm.track.setPointerCapture(event.pointerId); } catch {}
   moveArm(event);

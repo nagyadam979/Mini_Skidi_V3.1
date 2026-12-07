@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import * as ble from "./dist/ble.mjs";
-import { BleConsole, DRIVE_PIVOT_FORWARD_LIMIT, DRIVE_PIVOT_TURN_THRESHOLD, DriveJogSender, JogSender, MOTOR_DUTY_FLOOR_PERCENT, MOTOR_LEVEL_COUNT, driveJogCommand, driveMix, motorLevel, parseServoStatus, servoCommand, servoJogCommand, sliderRate } from "./dist/ble.mjs";
+import { BleConsole, DRIVE_FORWARD_INVERTED, DRIVE_PIVOT_FORWARD_LIMIT, DRIVE_PIVOT_TURN_THRESHOLD, DriveJogSender, JogSender, MOTOR_DUTY_FLOOR_PERCENT, MOTOR_LEVEL_COUNT, driveJogCommand, driveMix, motorLevel, parseServoStatus, servoCommand, servoJogCommand, sliderRate } from "./dist/ble.mjs";
 
 const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -92,6 +92,7 @@ test("actual disconnection cancels a pairing probe and never writes to the disco
   const { connection, device, writes } = await connectedConsole(() =>
     new Promise((resolve) => { releaseProbe = resolve; }));
   const auth = connection.authenticate({ retryMs: 1, timeoutMs: 250 });
+  await wait(0); // let the serialized queue start the protected status write
   device.dispatchEvent(new Event("gattserverdisconnected"));
   await assert.rejects(auth, /megszakadt/);
   releaseProbe();
@@ -117,13 +118,35 @@ test("STOP gets the next write, and a long motion is written once without splitt
   const motor = "drivejog 100 -100 100";
   assert.ok(motor.length > 20);
   const motion = connection.send(motor);
+  await wait(0); // distinguish a write already on air from queued writes STOP may discard
   const stop = connection.stop();
   assert.equal(connection.stop(), stop);
   await assert.rejects(connection.send("status"), /folyamatban/);
+  await wait(0);
   assert.deepEqual(writes, [motor]);
   releaseMotion();
   await Promise.all([motion, stop]);
   assert.deepEqual(writes, [motor, "stop all"]);
+});
+
+test("concurrent motor and servo refreshes serialize one GATT write at a time", async () => {
+  let releaseFirst;
+  let inFlight = 0, maximumInFlight = 0;
+  const { connection, writes } = await connectedConsole(() => {
+    inFlight += 1; maximumInFlight = Math.max(maximumInFlight, inFlight);
+    if (writes.length === 1) return new Promise((resolve) => { releaseFirst = () => { inFlight -= 1; resolve(); }; });
+    inFlight -= 1;
+    return Promise.resolve();
+  });
+  const servo = connection.send("servojog 40 0");
+  const drive = connection.send("drivejog 50 50 0");
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(writes, ["servojog 40 0"]);
+  releaseFirst();
+  await Promise.all([servo, drive]);
+  assert.deepEqual(writes, ["servojog 40 0", "drivejog 50 50 0"]);
+  assert.equal(maximumInFlight, 1);
+  connection.disconnect();
 });
 
 test("a disconnection during a write discards the queued STOP and prevents further writes", async () => {
@@ -131,6 +154,7 @@ test("a disconnection during a write discards the queued STOP and prevents furth
   const { connection, device, writes } = await connectedConsole(() =>
     new Promise((_, reject) => { failMotion = reject; }));
   const motion = connection.send("status");
+  await wait(0);
   const stop = connection.stop();
   device.dispatchEvent(new Event("gattserverdisconnected"));
   failMotion(new Error("GATT closed"));
@@ -466,7 +490,7 @@ test("JogSender stops writing on close or a disconnected client and BleConsole n
   assert.ok(writes.slice(0, -1).every((command) => command === "servojog 0 70"));
 });
 
-test("JogSender over BleConsole leaves one write in flight and swallows the single-write guard", async () => {
+test("JogSender over BleConsole queues other commands behind the active GATT write", async () => {
   let release;
   const { connection, writes } = await connectedConsole(() =>
     writes.length === 1 ? new Promise((resolve) => { release = resolve; }) : Promise.resolve());
@@ -474,8 +498,10 @@ test("JogSender over BleConsole leaves one write in flight and swallows the sing
   sender.set(60, 0);
   await wait(25);
   assert.deepEqual(writes, ["servojog 60 0"]);
-  await assert.rejects(connection.send("status"), /folyamatban/);
+  const status = connection.send("status");
+  assert.deepEqual(writes, ["servojog 60 0"]);
   release();
+  await status;
   await wait(25);
   assert.ok(writes.length >= 2);
   sender.stop();
@@ -603,12 +629,12 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
   return app;
 }
 
-test("page wiring: full servo joystick deflection is 100 percent and held movement locks motor sticks", async () => {
+test("page wiring: full servo joystick deflection is 100 percent and motor sticks remain enabled", async () => {
   const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 1);
   assert.equal(app.text("bucket-value"), "+100 %");
-  assert.equal(app.el("drive-track")["attr:aria-disabled"], "true");
+  assert.equal(app.el("drive-track")["attr:aria-disabled"], "false");
   await app.release("bucket");
   await app.hold("fork", 1);
   assert.equal(app.text("fork-value"), "+100 %");
@@ -620,6 +646,17 @@ test("the PWA has no calibration controls or obsolete timed motor buttons", () =
   assert.ok(!html.includes("Kalibrálás"));
   assert.ok(!html.includes("data-motor="));
   assert.ok(html.includes("teljes kitérítésnél legfeljebb 30 °/s"));
+});
+
+test("landscape control screen keeps all four sticks visible and secondary tools collapsed", async () => {
+  assert.match(html, /class="control-layout"/);
+  assert.match(html, /id="drive-track"/);
+  for (const id of ["arm-track", "bucket-track", "fork-track"]) assert.ok(html.includes(`id="${id}"`));
+  assert.match(html, /<details class="panel secondary"/);
+  const css = await readFile(new URL("./dist/style.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(orientation: landscape\)/);
+  assert.match(css, /height: 100dvh/);
+  assert.match(css, /touch-action: none/);
 });
 
 test("page wiring: the knob position is the amplitude and the percent is linear between the floor and the cap", async () => {
@@ -907,20 +944,22 @@ test("motor levels have a deadzone and five steps from the 40 percent floor to 1
 });
 
 test("drive mixing pivots only in the turn sectors and otherwise prevents counter-rotation", () => {
-  assert.deepEqual(driveMix(0, 1), { left: 100, right: 100 });
-  assert.deepEqual(driveMix(.5, .5), { left: 100, right: 0 });
+  assert.equal(DRIVE_FORWARD_INVERTED, true);
+  assert.deepEqual(driveMix(0, 1), { left: -100, right: -100 });
+  assert.deepEqual(driveMix(0, -1), { left: 100, right: 100 });
+  assert.deepEqual(driveMix(.5, .5), { left: 0, right: -100 });
   assert.equal(DRIVE_PIVOT_TURN_THRESHOLD, .95);
   assert.equal(DRIVE_PIVOT_FORWARD_LIMIT, .45);
   assert.deepEqual(driveMix(1, .45), { left: 100, right: -100 });
   assert.deepEqual(driveMix(1, -.45), { left: 100, right: -100 });
   assert.deepEqual(driveMix(-1, .45), { left: -100, right: 100 });
-  assert.deepEqual(driveMix(1, .46), { left: 100, right: 0 });
-  assert.deepEqual(driveMix(1, -.46), { left: 0, right: -100 });
+  assert.deepEqual(driveMix(1, .46), { left: 0, right: -100 });
+  assert.deepEqual(driveMix(1, -.46), { left: 100, right: 0 });
   assert.deepEqual(driveMix(.95, 0), { left: 100, right: -100 });
   assert.deepEqual(driveMix(.94, 0), { left: 100, right: 0 });
   assert.deepEqual(driveMix(-.94, 0), { left: 0, right: 100 });
-  assert.deepEqual(driveMix(.8, .6), { left: 100, right: 0 });
-  assert.deepEqual(driveMix(-.8, .6), { left: 0, right: 100 });
+  assert.deepEqual(driveMix(.8, .6), { left: 0, right: -100 });
+  assert.deepEqual(driveMix(-.8, .6), { left: -100, right: 0 });
   assert.deepEqual(driveMix(3, 0), { left: 100, right: -100 });
 });
 
@@ -938,18 +977,34 @@ test("DriveJogSender refreshes and sends one zero on release", async () => {
   sender.close();
 });
 
-test("page wiring maps sticks to drive percentages, pivots, locks servo sticks and zeros at release", async () => {
+test("page wiring maps sticks to inverted drive percentages, pivots, allows servo sticks and zeros at release", async () => {
   const app = await loadApp();
   await app.connect();
   app.writes.length = 0;
   await app.holdDrive(1, 0);
-  assert.equal(app.text("drive-value"), "Bal +100 % · Jobb -100 %");
-  assert.equal(app.el("bucket-track")["attr:aria-disabled"], "true");
+  assert.equal(app.text("drive-value"), "Bal +100 % · Jobb -100 %"); // x-axis pivot is unchanged
+  assert.equal(app.el("bucket-track")["attr:aria-disabled"], "false");
   await wait(120);
   assert.ok(app.driveWrites().includes("drivejog 100 -100 0"));
   await app.releaseDrive();
   assert.equal(app.driveWrites().at(-1), "drivejog 0 0 0");
   await app.hold("bucket", 1);
-  assert.equal(app.el("drive-track")["attr:aria-disabled"], "true");
+  assert.equal(app.el("drive-track")["attr:aria-disabled"], "false");
   await app.release("bucket");
+});
+
+test("page wiring runs servo and drive jogs together and sends each sender's release zero", async () => {
+  const app = await loadApp();
+  await app.connect(); app.writes.length = 0;
+  await app.holdDrive(0, 1);
+  await app.hold("bucket", .6);
+  await wait(240);
+  assert.ok(app.driveWrites().some((command) => command === "drivejog -100 -100 0"));
+  assert.ok(app.jogWrites().some((command) => command === "servojog 60 0"));
+  await app.releaseDrive();
+  assert.equal(app.driveWrites().at(-1), "drivejog 0 0 0");
+  assert.ok(app.jogWrites().at(-1) !== "servojog 0 0", "releasing drive must not release a held servo");
+  await app.release("bucket");
+  await wait(30);
+  assert.equal(app.jogWrites().at(-1), "servojog 0 0");
 });

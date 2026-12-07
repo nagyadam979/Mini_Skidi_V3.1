@@ -8,6 +8,7 @@ export const MOTOR_DUTY_FLOOR_PERCENT = 40;
 export const MOTOR_DEADZONE = 0.08;
 export const DRIVE_PIVOT_TURN_THRESHOLD = 0.95;
 export const DRIVE_PIVOT_FORWARD_LIMIT = 0.45;
+export const DRIVE_FORWARD_INVERTED = true;
 
 export function isAuthenticatedStatus(line) {
   return /^STATUS fault=(clear|ACTIVE), BLE=authenticated,/.test(line);
@@ -34,7 +35,7 @@ export function motorLevel(position, { levels = MOTOR_LEVEL_COUNT, floorPercent 
 
 export function driveMix(x, y) {
   const axis = (value) => Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
-  const turn = axis(x), forward = axis(y);
+  const turn = axis(x), forward = axis(DRIVE_FORWARD_INVERTED ? -y : y);
   if (Math.abs(turn) >= DRIVE_PIVOT_TURN_THRESHOLD && Math.abs(forward) <= DRIVE_PIVOT_FORWARD_LIMIT) {
     const pivot = motorLevel(turn);
     return { left: pivot, right: -pivot };
@@ -228,6 +229,7 @@ export class BleConsole {
   #decoder = new TextDecoder();
   #partial = "";
   #activeWrite;
+  #writeQueue = Promise.resolve();
   #stopWrite;
   #authentication;
   #didDisconnect;
@@ -328,16 +330,16 @@ export class BleConsole {
 
   async send(command) {
     if (!this.#rx) throw new Error("Nincs Bluetooth-kapcsolat.");
-    if (this.#activeWrite || this.#stopWrite) throw new Error("Egy Bluetooth-parancs már folyamatban van.");
+    if (this.#stopWrite) throw new Error("A STOP már folyamatban van.");
     // One complete command per write. A drive command can exceed 20 bytes.
     // Never split or retry a motion write, since each write can start motion.
-    const write = this.#rx.writeValueWithResponse(encoder.encode(command));
+    const write = this.#writeQueue.catch(() => {}).then(async () => {
+      if (!this.#rx || this.#stopWrite) throw new Error("A Bluetooth-kapcsolat vagy parancssor leállt.");
+      await this.#rx.writeValueWithResponse(encoder.encode(command));
+    });
     this.#activeWrite = write;
-    try {
-      await write;
-    } finally {
-      this.#activeWrite = undefined;
-    }
+    this.#writeQueue = write;
+    try { await write; } finally { if (this.#activeWrite === write) this.#activeWrite = undefined; }
   }
 
   stop() {
@@ -346,10 +348,12 @@ export class BleConsole {
   }
 
   async #sendStop() {
-    // Chrome serializes GATT operations. Wait for the write already on air,
-    // then send STOP before accepting any new ordinary command.
-    if (this.#activeWrite) await this.#activeWrite.catch(() => {});
+    // Let the active GATT operation finish, discard ordinary writes still
+    // waiting in the queue, then send STOP before accepting new commands.
+    await this.#writeQueue.catch(() => {});
     if (!this.#rx) throw new Error("Nincs Bluetooth-kapcsolat.");
-    await this.#rx.writeValueWithResponse(encoder.encode("stop all"));
+    const write = this.#rx.writeValueWithResponse(encoder.encode("stop all"));
+    this.#activeWrite = write;
+    try { await write; } finally { if (this.#activeWrite === write) this.#activeWrite = undefined; }
   }
 }

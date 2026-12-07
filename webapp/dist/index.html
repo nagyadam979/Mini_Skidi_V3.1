@@ -23,7 +23,7 @@
 
     <section class="panel connection" aria-label="Kapcsolat">
       <p id="connection" role="status">Nincs kapcsolat</p>
-      <p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p>
+      <details class="help"><summary>Biztonság és visszajelzés</summary><p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p></details>
       <div class="row">
         <button id="connect" class="primary" type="button" disabled>Kapcsolódás</button>
         <button id="disconnect" type="button" disabled>Leválasztás</button>
@@ -36,9 +36,10 @@
       </details>
     </section>
 
-    <section class="panel" aria-labelledby="jog">
+    <div class="control-layout">
+    <section class="panel servo-controls" aria-labelledby="jog">
       <h2 id="jog">Szervók (joystick)</h2>
-      <p class="hint">Húzd felfelé vagy lefelé a gombokat. Fel: a szög nő, le: csökken. Középen a szervó megáll; elengedéskor a gomb visszaugrik középre. A szervó- és motorjoystickek egyszerre nem használhatók.</p>
+      <p class="hint">Húzd felfelé vagy lefelé a gombokat. Fel: a szög nő, le: csökken. Középen a szervó megáll; elengedéskor a gomb visszaugrik középre. A motorokkal egyszerre is használható.</p>
       <div class="sticks" role="group" aria-label="Szervó joystickok">
         <div class="stick">
           <span id="bucket-name" class="stick-name">Kanál</span>
@@ -54,12 +55,17 @@
           </div>
           <span id="fork-value" class="stick-value" aria-live="off">0 %</span>
         </div>
+        <div class="stick">
+          <span id="arm-name" class="stick-name">Kar</span>
+          <div id="arm-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="arm-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="arm-knob" class="knob"></div></div>
+          <span id="arm-value" class="stick-value" aria-live="off">0 %</span>
+        </div>
       </div>
       <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
-      <p class="hint">A sebességet csak a kitérítés nagysága adja: minél messzebb húzod a gombot a középtől, annál gyorsabb a mozgás, teljes kitérítésnél legfeljebb 30 °/s. A becsült szöget a firmware tartja számon.</p>
+      <details class="help"><summary>Szervó-sebesség és becslés</summary><p>A sebességet csak a kitérítés nagysága adja: minél messzebb húzod a gombot a középtől, annál gyorsabb a mozgás, teljes kitérítésnél legfeljebb 30 °/s. A becsült szöget a firmware tartja számon.</p></details>
     </section>
 
-    <section class="panel" aria-labelledby="motion">
+    <section class="panel motor-controls" aria-labelledby="motion">
       <h2 id="motion">Motorok</h2>
       <p class="hint">A hajtásnál húzd a kart előre/hátra és oldalra forduláshoz. Helyben fordulás közel teljes oldalirányú kitérésnél, kis előre/hátra kitéréssel lehetséges; máskor a belső lánctalp megáll. A kar joystickja függőleges. A nagyobb kitérés magasabb sebességfokozatot ad. Elengedéskor mindhárom motor leáll.</p>
       <div class="drive-sticks" role="group" aria-label="Motorjoystickek">
@@ -68,16 +74,12 @@
           <div id="drive-track" class="track track-2d" role="slider" aria-orientation="2d" aria-labelledby="drive-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="drive-knob" class="knob"></div></div>
           <span id="drive-value" class="stick-value" aria-live="off">Bal 0 % · Jobb 0 %</span>
         </div>
-        <div class="stick">
-          <span id="arm-name" class="stick-name">Kar</span>
-          <div id="arm-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="arm-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="arm-knob" class="knob"></div></div>
-          <span id="arm-value" class="stick-value" aria-live="off">0 %</span>
-        </div>
       </div>
     </section>
+    </div>
 
-    <section class="panel" aria-labelledby="servos">
-      <h2 id="servos">Szervók (célszög)</h2>
+    <details class="panel secondary" aria-labelledby="servos">
+      <summary><span id="servos">Szervók (célszög)</span></summary>
       <p class="hint">A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
       <form data-servo="bucket">
         <fieldset class="actuator servo" disabled>
@@ -95,18 +97,18 @@
           <button type="submit">Mozgatás</button>
         </fieldset>
       </form>
-    </section>
+    </details>
 
-    <section class="panel" aria-labelledby="diagnosis">
+    <details class="panel secondary" aria-labelledby="diagnosis">
+      <summary><span id="diagnosis">Diagnosztika és firmware válaszok</span></summary>
       <div class="section-head">
-        <h2 id="diagnosis">Diagnosztika</h2>
         <button id="status" type="button" disabled>Állapot lekérése</button>
       </div>
       <details>
         <summary>Firmware válaszai</summary>
         <pre id="log" tabindex="0">Még nincs válasz.</pre>
       </details>
-    </section>
+    </details>
   </main>
   <footer>
     <button id="stop" type="button" disabled>STOP<span>Összes kimenet leállítása</span></button>

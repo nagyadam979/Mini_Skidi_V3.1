@@ -104,8 +104,8 @@ szöge **0–180°**, a `servo fork <szög>` szöge **0–90°** (a 90° feletti
 firmware elutasítja; a határ az `include/smoke_config.hpp` `FORK_MAX_ANGLE` értéke).
 Egy parancs legfeljebb **1000 ms-ig** ad jelet, utána automatikusan leválasztja;
 ugyanaz a szervó új parancs előtt 1000 ms pihenőt tart. Futó parancs nem hosszabbítható
-ismétléssel. Egyszerre egy szervó próbálható, és szervójel mellett DC-motor nem indul;
-aktív DC-motor mellett szervóparancs nem indul. A `stop all` minden DC-motort leállít
+ismétléssel. Egyszerre egy szervó próbálható; a szervók és a DC-motorok párhuzamosan
+működhetnek. A `stop all` minden DC-motort leállít
 és mindkét szervójelet leválasztja. A `servo ... off` mindig kérhető.
 
 Az **első cél azonnali pozícióparancs**, mert a mechanikai helyzet ismeretlen; az első
@@ -185,8 +185,8 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
   megugorhat** ehhez a szöghez, a saját sebességével. Erre a gombot óvatosan indítsd.
 * Egy tengelyre küldött kitérés (a másik `0`) a leválasztott másik szervót **nem** indítja el.
 * A szokásos őrök érvényesek: fault, LEDC-hibaretesz, OTA, monitor-átmenet;
-  aktív DC-motor mellett a `servojog` elutasított, és jog közben a DC-motor- és a sima
-  `servo <név> <szög>` parancs is (foglalt). A `stop all`, `servo <név> off`, DRV8833-fault,
+  a `servojog` DC-motor mellett is használható, de sima `servo <név> <szög>` nem indul,
+  amíg az adott szervó aktív. A `stop all`, `servo <név> off`, DRV8833-fault,
   OTA, monitor-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
   BLE-ről indított jog kapcsolatvesztéskor azonnal leáll (a tartott helyzet is BLE-mozgásnak számít);
   a sebesség-holtember (500 ms) megegyezik a BLE-korláttal, a helyzettartás 3 s-ig

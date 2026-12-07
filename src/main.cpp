@@ -1022,16 +1022,6 @@ bool anyServoActive() { return bucketServo.isActive() || forkServo.isActive(); }
 // Nothing is energized (a static-level motor is active without a PWM attachment, so check both).
 bool systemQuiet() { return !anyMotorActive() && !anyServoActive() && !otaInProgress; }
 
-// A DC motor command takes over from servos that are only jog-held (joystick control), so the
-// tracks never wait for the servo hold to expire. A plain `servo <angle>` command is not taken over.
-bool releaseJoggingServosForMotor() {
-  CauseScope cause(evlog::MotorTake);
-  for (InteractiveServo* servo : {&bucketServo, &forkServo}) {
-    if (servo->isJogging()) servo->stop();
-  }
-  return !ledcFailureLatched && !anyServoActive();
-}
-
 bool allOutputsReleased() {
   return leftMotor.isReleased() && rightMotor.isReleased() && armMotor.isReleased() &&
          bucketServo.isReleased() && forkServo.isReleased();
@@ -1079,7 +1069,7 @@ void printHelp() {
   Console.printf("  servojog <bucket> <fork>  -100..100 %% of %u deg/s, eased; holds, off after %u ms idle\n",
                  smoke::SERVO_JOG_MAX_DPS, smoke::SERVO_JOG_IDLE_RELEASE_MS);
   Console.println("  servocal bucket|fork min|max|reset  set end stop from the estimate (-2 deg margin); no args: show");
-  Console.println("  One servo at a time; DC motors and servo signals are mutually exclusive");
+  Console.println("  One servo at a time; DC motors and servo signals may run together");
   Console.printf("  level <left|right|arm> <direction> [duration_ms]  (static level probe, max %u ms)\n",
                  smoke::LEVEL_MAX_DURATION_MS);
   Console.println("  stop left | stop right | stop arm | stop all");
@@ -1361,11 +1351,6 @@ bool parseDirection(const char* token, const bool isArm, Direction& direction) {
 void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   if (driveJogActive) { rejectCommand("stop drivejog before timed motor commands"); return; }
   if (!actuatorStartAllowed()) return;
-  if (anyServoActive() && !releaseJoggingServosForMotor()) {
-    if (ledcFailureLatched) stopAll("servo release failure", evlog::FaultStop);
-    else rejectCommand("release servo signal before DC motor commands");
-    return;
-  }
   if (tokenCount < 3 || tokenCount > 5) {
     rejectCommand(
         "use: motor <left|right|arm> <direction> [duty] [duration]");
@@ -1438,7 +1423,6 @@ void handleDriveJog(char* const* tokens, const size_t tokenCount, const bool fro
     return;
   }
   if (!actuatorStartAllowed()) return;
-  if (anyServoActive()) { rejectCommand("release servo signal before drivejog"); return; }
   if (anyMotorActive() && !driveJogActive) { rejectCommand("release active DC motor before drivejog"); return; }
   const uint32_t nowMs = millis();
   if (!leftMotor.joystick(left, nowMs) || !rightMotor.joystick(right, nowMs) ||
@@ -1457,11 +1441,6 @@ void handleDriveJog(char* const* tokens, const size_t tokenCount, const bool fro
 // be blamed on the PWM peripheral. Same fault/OTA/servo guards and stop paths.
 void handleLevel(char* const* tokens, const size_t tokenCount) {
   if (!actuatorStartAllowed()) return;
-  if (anyServoActive() && !releaseJoggingServosForMotor()) {
-    if (ledcFailureLatched) stopAll("servo release failure", evlog::FaultStop);
-    else rejectCommand("release servo signal before DC motor commands");
-    return;
-  }
   if (tokenCount < 3 || tokenCount > 4) {
     rejectCommand("use: level <left|right|arm> <direction> [duration_ms]");
     return;
@@ -1535,8 +1514,8 @@ void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
     return;
   }
   if (!actuatorStartAllowed()) return;
-  if (anyMotorActive() || anyServoActive()) {
-    rejectCommand("release active DC motor/servo before servo commands");
+  if (anyServoActive()) {
+    rejectCommand("release active servo before servo commands");
     return;
   }
   uint32_t angle = 0;
@@ -1609,7 +1588,6 @@ void handleServoJog(char* const* tokens, const size_t tokenCount, const bool fro
     return;
   }
   if (!actuatorStartAllowed()) { refuse(guardReason); return; }
-  if (anyMotorActive()) { refuse(evlog::Motor); rejectCommand("release active DC motor before servojog"); return; }
   if ((bucketServo.isActive() && !bucketServo.isJogging()) || (forkServo.isActive() && !forkServo.isJogging())) {
     refuse(evlog::Busy);
     rejectCommand("servo busy with a servo command; release it before servojog");

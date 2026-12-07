@@ -142,3 +142,40 @@ footer {
 .track[data-held="true"] .knob { box-shadow: 0 0 0 .4rem rgba(242, 191, 87, .28); }
 .readout { text-align: center; font-weight: 650; font-size: .95rem; font-variant-numeric: tabular-nums; }
 .readout + .readout { margin-top: .15rem; }
+
+@media (orientation: landscape) and (min-width: 600px) {
+  body { min-height: 100dvh; overflow-x: hidden; }
+  main {
+    width: 100%; max-width: 78rem; min-height: 100dvh; height: 100dvh;
+    padding: .55rem 1rem calc(4.4rem + env(safe-area-inset-bottom));
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(12rem, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto; gap: .45rem .8rem; overflow: hidden;
+  }
+  header { grid-column: 1; grid-row: 1; margin: 0; gap: .45rem; }
+  header img { width: clamp(30px, 8vh, 48px); height: clamp(30px, 8vh, 48px); }
+  h1 { font-size: clamp(1.05rem, 4vh, 1.5rem); }
+  header p { font-size: .75rem; line-height: 1.2; }
+  .panel { padding: .55rem; margin: 0; border-radius: .65rem; min-width: 0; }
+  .connection { grid-column: 3; grid-row: 1; align-self: start; }
+  #feedback, .connection > details { display: none; }
+  .connection > .row { margin-top: .45rem; gap: .35rem; }
+  .connection button { min-height: 2.35rem; padding: .3rem; font-size: .85rem; }
+  #connection { font-size: .88rem; }
+  .control-layout { grid-column: 1 / span 2; grid-row: 2; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: .65rem; min-height: 0; }
+  .motor-controls { grid-column: 1; grid-row: 1; }
+  .servo-controls { grid-column: 2; grid-row: 1; }
+  h2 { font-size: clamp(.9rem, 2.6vh, 1.1rem); }
+  .hint, .help { display: none; }
+  .sticks, .drive-sticks { margin: .35rem 0 0; gap: .2rem; }
+  .servo-controls .sticks { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stick { gap: .15rem; }
+  .stick-name, .stick-value, .readout { font-size: clamp(.7rem, 2.2vh, .85rem); }
+  .track { width: clamp(2.7rem, 9vh, 3.6rem); height: min(42vh, 220px); }
+  .track-2d { width: min(40vh, 30vw, 220px); height: min(40vh, 220px); }
+  .knob { width: clamp(34px, 9vh, 48px); height: clamp(34px, 9vh, 48px); margin: clamp(-24px, -4.5vh, -17px) 0 0 clamp(-24px, -4.5vh, -17px); }
+  .secondary { grid-row: 3; align-self: start; }
+  .secondary > summary { min-height: 1.3rem; font-size: .78rem; }
+  footer { padding: .4rem 1rem calc(.4rem + env(safe-area-inset-bottom)); }
+  #stop { max-width: 20rem; min-height: 2.8rem; font-size: 1rem; }
+  #stop span { display: inline; margin-left: .4rem; font-size: .75rem; }
+}

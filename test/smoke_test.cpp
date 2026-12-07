@@ -366,11 +366,16 @@ void driveJogTests() {
   ble_console::testInbox.endSession(); serviceSafety(); stopped();
 #endif
 
-  // Servo signals and drivejog are mutually exclusive in both directions.
-  reset(); command("servo bucket 90"); command("drivejog 100 0 0");
-  assert(bucketServo.isActive() && !anyMotorActive());
-  reset(); command("drivejog 0 0 100"); command("servojog 20 0");
-  assert(anyMotorActive() && !anyServoActive());
+  // Drive and servo jogs can run together, then each command can release its own outputs.
+  reset(); command("servojog 20 0", ConsoleSource::Ble); command("drivejog 100 0 0", ConsoleSource::Ble);
+  assert(bucketServo.isActive() && anyMotorActive() && bleMotionActive);
+  command("drivejog 0 0 0", ConsoleSource::Ble); assert(!anyMotorActive() && bucketServo.isActive() && bleMotionActive);
+  command("servojog 0 0", ConsoleSource::Ble); assert(bucketServo.isActive() && bleMotionActive);
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(!anyServoActive() && !bleMotionActive);
+  reset(); command("drivejog 0 0 100", ConsoleSource::Ble); command("servojog 20 0", ConsoleSource::Ble);
+  assert(anyMotorActive() && anyServoActive() && bleMotionActive);
+  command("servojog 0 0", ConsoleSource::Ble); assert(anyMotorActive() && anyServoActive() && bleMotionActive);
+  command("drivejog 0 0 0", ConsoleSource::Ble); assert(!anyMotorActive() && anyServoActive() && bleMotionActive);
   reset(); command("drivejog 101 0 0"); stopped(); assert(attachCalls == 0);
 }
 
@@ -415,7 +420,7 @@ void levelProbeTests() {
   reset(); command("level right reverse"); command("stop all"); stopped();
   reset(); command("level arm up"); faultPinValue = LOW; serviceSafety(); stopped();
   reset(); command("servo bucket 90"); command("level arm up");
-  assert(bucketServo.isActive() && !anyMotorActive() && pinDuty[smoke::PIN_ARM_IN1] == 0);
+  assert(bucketServo.isActive() && armMotor.isActive() && pinDuty[smoke::PIN_ARM_IN1] == HIGH);
   command("stop all"); stopped();
   reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
   ArduinoOTA.start(); command("level arm up"); stopped(); ArduinoOTA.error(1);
@@ -726,16 +731,16 @@ void servoJogTests() {
   clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(!bleMotionActive);
   reset(); command("servojog 0 0", ConsoleSource::Ble); assert(!bleMotionActive); // Nothing engaged.
 
-  // Mutual exclusion with DC motors and plain servo commands.
+  // DC motors and servo signals are independent; servocal still requires quiet motors.
   reset(); command("motor left forward"); command("servojog 10 10");
-  assert(!anyServoActive() && attachCalls == 1 && leftMotor.isActive());
+  assert(anyServoActive() && leftMotor.isActive());
   command("stop all"); stopped();
-  reset(); command("servojog 10 0"); command("motor left forward");  // A motor command takes over a jog-held servo.
-  assert(leftMotor.isActive() && !anyServoActive() && !pinAttached[kBucketPin]);
+  reset(); command("servojog 10 0"); command("motor left forward");
+  assert(leftMotor.isActive() && bucketServo.isActive() && pinAttached[kBucketPin]);
   command("stop all"); stopped();
-  reset(); command("servo bucket 90"); command("motor left forward");  // A plain servo command is not taken over.
-  assert(!anyMotorActive() && bucketServo.isActive() && !bucketServo.isJogging());
-  command("level arm up"); assert(!anyMotorActive());
+  reset(); command("servo bucket 90"); command("motor left forward");
+  assert(leftMotor.isActive() && bucketServo.isActive() && !bucketServo.isJogging());
+  command("level arm up"); assert(leftMotor.isActive());
   command("stop all"); stopped();
   reset(); command("servojog 10 0");
   command("servo fork 30"); assert(!forkServo.isActive() && attachCalls == 1);
@@ -953,7 +958,7 @@ void servoJogEasingTests() {
   held("servojog 50 50"); command("servo bucket off");
   assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[kBucketPin]); command("servo fork off"); stopped();
   held("servojog 50 50"); faultPinValue = LOW; serviceSafety(); stopped();
-  held("servojog 50 50"); command("motor left forward"); assert(leftMotor.isActive() && !anyServoActive());  // The motor takes over.
+  held("servojog 50 50"); command("motor left forward"); assert(leftMotor.isActive() && anyServoActive());
   command("stop all"); stopped();
   held("servojog 50 50");
   command("servo bucket 60"); assert(bucketServo.isJogging());  // Plain servo command rejected, jog kept.
@@ -1364,8 +1369,7 @@ void eventLogJogTests() {
   reset(); wirelessReady = true; WiFi.state = 0; command("servojog 20 30");
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::WiFiLost);
   reset(); command("motor left forward"); command("servojog 5 6");
-  rejects = logOf(evlog::JogRej);
-  assert(rejects.size() == 1 && rejects[0].tag == evlog::Motor && rejects[0].a == 5 && rejects[0].b == 6);
+  assert(leftMotor.isActive() && bucketServo.isActive() && logOf(evlog::JogRej).empty());
   reset(); command("servo bucket 90"); command("servojog 5 6");
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Busy && logOf(evlog::Jog).empty());
   reset(); failAttach = true; command("servojog 10 0");
@@ -1408,7 +1412,8 @@ void eventLogJogTests() {
   reset(); command("servojog 50 0"); command("servo bucket off");
   assert(releaseCause(0) == evlog::Off && logOf(evlog::Release).size() == 1);
   reset(); command("servojog 50 0"); command("motor left forward");
-  assert(releaseCause(0) == evlog::MotorTake && logOf(evlog::Release).size() == 1);
+  assert(bucketServo.isJogging() && leftMotor.isActive() && logOf(evlog::Release).empty());
+  command("stop all"); assert(releaseCause(0) == evlog::Stop && logOf(evlog::Release).size() == 1);
   reset(); command("servojog 50 50"); faultPinValue = LOW; serviceSafety();
   assert(releaseCause(0) == evlog::FaultStop && releaseCause(1) == evlog::FaultStop);
   reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); WiFi.state = 0; serviceSafety();
@@ -2010,7 +2015,7 @@ int main() {
   assert(bucketServo.isActive() && pinDuty[kBucketPin] == 1229 && !allOutputsReleased());
   assert(pinFrequency[kBucketPin] == 50 && pinResolution[kBucketPin] == 14);
   command("motor left forward"); command("servo fork 90"); command("servo bucket 120");
-  assert(attachCalls == 1 && !anyMotorActive() && !forkServo.isActive());
+  assert(attachCalls == 2 && leftMotor.isActive() && !forkServo.isActive());
   clockMs = 999; serviceSafety(); assert(bucketServo.isActive());
   clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
   clockMs = 1999; command("servo bucket 120"); stopped();
@@ -2021,10 +2026,11 @@ int main() {
   command("servo fork 60"); assert(pinDuty[kForkPin] == 1092); // First target directly:1333us.
   otaInProgress = true; command("servo fork off"); stopped(); // Release is always available.
   command("servo bucket 90"); stopped(); otaInProgress = false;
-  command("motor left forward"); assert(leftMotor.isActive());
+  reset(); command("motor left forward"); assert(leftMotor.isActive());
   assert(pinFrequency[5] == 20000 && pinResolution[5] == 8);
-  const auto beforeServoBusy = attachCalls; command("servo fork 90");
-  assert(attachCalls == beforeServoBusy && !anyServoActive()); command("stop all"); stopped();
+  const auto beforeServoStart = attachCalls; command("servo fork 90");
+  assert(attachCalls == beforeServoStart + 1 && leftMotor.isActive() && forkServo.isActive());
+  command("stop all"); stopped();
 
   reset(); clockMs = UINT32_MAX - 499; command("servo fork 90");
   clockMs = 0; serviceSafety(); assert(forkServo.isActive());
