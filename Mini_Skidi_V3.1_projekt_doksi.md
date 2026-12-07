@@ -190,6 +190,11 @@ jobb = TB6612 (hajtás) + szervók):
 
 Megjegyzések:
 - GPIO0 tartalék, ebben a projektben nincs akkufeszültség-mérés.
+- **A GPIO20/21 a C3 UART0 lábai (RX/TX).** Amíg a program nem fogja őket (ESP táp nélkül,
+  indulás, újraindulás), lebegnek vagy HIGH-ok, és indításkor a ROM-bootloader üzenetei is
+  kimennek a TX-en (GPIO21 = villa). A szervók ilyenkor maguktól mozoghatnak (2026-12-07,
+  labortápos próbán megfigyelve). Megoldás: **10 kΩ lehúzó** mindkét szervójel és GND közé.
+  Részletek: SMOKE_TEST.md, „Szervó-hibaesetek”.
 - Így a DRV8833 minden vezetéke (IN-ek + ULT) a bal oldalra, a TB6612 mind a négy
   vezérlőlába a jobb oldalra fut – PCB-nként egy kábelköteg.
 
@@ -270,3 +275,5 @@ a PWM-et a másik IN lábra** (`ledcDetach` + `ledcAttach`, Arduino core 3.x). �
 - [ ] Kód: GPIO kiosztás a 4.2 táblázat szerint, LEDC 20kHz + duty-limitek, kar-timeout,
       irányváltásnál ledcDetach/ledcAttach csere (C3: max 6 LEDC csatorna!)
 - [ ] Első felpróbálás: szervórángás figyelése terhelés alatt → ha van, B-terv (VM az akkura)
+- [ ] 10 kΩ lehúzó a GPIO20/21 szervójelekre (UART-lábak, indításkor/táp nélkül lebegnek)
+- [ ] Villa: nem áll meg elengedésre, ~1 A terhelés nélkül → `servo fork 90` próba (360°-os vagy hibás szervó?)

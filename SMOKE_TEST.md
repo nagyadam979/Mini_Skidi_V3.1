@@ -275,7 +275,9 @@ log save         azonnali mentés flash-be
 Egy sor: `LOG  12345 ms  JOGCMD b=40 f=0 gap=103 ms q=4`. Az `ms` az indulás óta eltelt
 idő (32 bites `millis()`, kb. 49 naponként fordul át). A kiírás fejléce:
 `LOG header ring=256 events=<összes> lost=<felülírt> boot=<indításszám> saves=<mentések> fails=<sikertelen mentések>`,
-a vége `LOG end`. A `log prev` fejléce `LOG prev ring=192 ...`; ott a `saves` és a `fails` az
+utána egy újraindítás-előzmény sor:
+`LOG resets total=<összes indulás> newest first: <ok> <ok> ...` (a legutóbbi 8 indulás oka, a
+legfrissebb elöl), a vége `LOG end`. A `log prev` fejléce `LOG prev ring=192 ...`; ott a `saves` és a `fails` az
 **aktuális** indítás mentéseinek száma. A `log clear` és a `log save` egy sort ír:
 `LOG save: ok|unchanged|FAILED|refused (output active)`.
 
@@ -309,7 +311,9 @@ valódi munka (`servojog`, szervó-bekapcsolás); így az USB-re dugás, vagy a 
 indította újraindítások nem írják felül az előző munkamenetet. A `log save` ezt szándékosan
 felülbírálja, a `log clear` feloldja. Az indításszám a blob fejlécében él: csak
 azokat az indításokat számolja, amelyeknek a naplója mentésre került, és a `log clear` után
-1-ről indul.
+1-ről indul. **Újraindítás-előzmény** (kulcs `rst`, 12 bájt): ezt minden indulás azonnal frissíti,
+akkor is, ha a munkamenetben semmi nem mozdult, ezért a panelon észrevétlenül történt
+újraindulások is látszanak (darabszám + az utolsó 8 `esp_reset_reason`). A `log clear` nem törli.
 
 **Eseménykódok** (a kiírásban látható szöveg, és a rekord mezői):
 
@@ -349,6 +353,22 @@ parancs sokat várt), vagy `BLEDROP` `refused`/`late` nem nulla, `LOOPGAP` sorok
 nincs `DEADMAN`/`RATE0`/`RELEASE` a parancsok megszűnése után, vagy a `RELEASE` `link`/`stopall`
 helyett `idle`. „Nem indul, aztán nagyot fordul”: `JOGREJ`, `BLEDROP` vagy nagy `gap` a nyomás
 elején, majd egy nagy `DUTY maxstep`.
+
+### Szervó-hibaesetek (nyitott, 2026-12-07)
+
+Panelon, a kétcsúszkás `servojog`-vezérléssel tapasztalt hibák és amit a napló mutatott.
+
+| # | Tünet | Mit mutatott a napló / próba | Következtetés |
+|---|---|---|---|
+| 1 | Szaggatott mozgás; néha nem indul, aztán hirtelen nagyot fordul | 1. panelnapló: a parancsok 90–135 ms-onként érkeznek, nincs `BLEDROP`, `JOGREJ`, `CMDDROP`, `LOOPGAP`; elengedés után a becslés ≤ 125 ms-on belül megáll | A BLE-átvitel és a firmware-időzítés rendben van; a hiba a szervó fizikai viselkedésében vagy a jelében keresendő |
+| 2 | A villa elengedés után sem áll meg, zúg/mozog, terhelés nélkül is kb. 1 A-t vesz fel; többször `stop all` kellett | 2. panelnapló (16 lépéses duty után): villa kalibrált határa 28..88°, `LIMIT fork min est=28.0` ismétlődik, közben a kérés `f=-50`; a firmware ilyenkor **állandó** impulzust ad; `DUTY maxstep=16`; sok `STOPALL ble` | Állandó jel mellett mozgó/áramot húzó szervó: vagy folyamatos forgású (360°-os) szervó, vagy a pozíciós szervó a mechanikának feszül, vagy hibás a visszacsatoló potméter |
+| 3 | A kanál nagyon lassan és darabosan mozog | 2. panelnapló: `LIMIT bucket max est=140.0`; a fizikai út kb. a becsült szög fele | Nyitott; az app jelenlegi sebességkorlátja 30°/s (`JOG_CAP_PERCENT=50`) |
+| 4 | Külső labortáp a DC-DC kimenetére (6 V, csak közös GND, az ESP nem futott): a szervók „maguktól” jártak, nem álltak meg | A naplóban nincs nyoma (akkor még csak a mozgásos munkamenet mentődött; azóta van `LOG resets`) | A szervójel a GPIO20 (U0RXD) és GPIO21 (U0TXD) lábon van. Amíg a program nem fogja őket (ESP táp nélkül, indulás, újraindulás), lebegnek vagy HIGH-ok, és indításkor a ROM-bootloader szövege is kimegy a TX-en. A szervó ezt zajként/hosszú impulzusként értelmezi |
+
+**Teendő:** 10 kΩ lehúzó ellenállás mindkét szervó jelvezetéke és a GND közé (a program indulása után
+a firmware úgyis LOW-ra húzza a lábat). Ezután próba panelon: `servo fork 90` (1500 µs) — ha a villa
+erre is folyamatosan forog, a szervó 360°-os vagy hibás. Minden próba után `log prev`, és a `LOG resets`
+sorból látszik, volt-e közben újraindulás (`BROWNOUT`, `panic`, `*_wdt`).
 
 **Korlátok.** A `diagnostics.hpp` UDP-számlálói (rejected/overwritten/replay_lost/send_drops)
 nem kerülnek a naplóba. A BLE-sor elavulási küszöbe (`Inbox::MaxAgeMs` = 200 ms) a `q` és a
