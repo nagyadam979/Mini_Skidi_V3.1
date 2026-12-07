@@ -114,6 +114,23 @@ rámpáz az új célhoz. Ez becsült parancsérték, nincs szög-visszamérés; 
 mellett a mechanika elmozdulhat. A jel leválasztása **nem tápmegszakítás**, és nem
 garantál tartónyomatékot vagy annak megszűnését.
 
+### Motorjoystick: `drivejog` és a webalkalmazás
+
+```text
+drivejog <left%> <right%> <arm%>
+```
+
+A három előjeles százalék (−100…100) a bal lánctalpat, a jobb lánctalpat és a kart
+vezérli; a firmware 300 ms frissítés nélkül mindhármat leállítja. A PWA-ban a
+kétdimenziós hajtásjoystick arcade keverést használ, a külön függőleges karjoystick
+pedig a kart mozgatja. Öt fokozat van 40–100% duty között, középhelyzeti holtjátékkal.
+Csak közel teljes oldalirányú kitérésnél (|x| ≥ 0,95), kis előre/hátra kitéréssel
+(|y| ≤ 0,45) fordul helyben; egyébként az ellenkező irányba hajtó belső lánctalp
+megáll, így haladás közben nincs ellenkező irányú lánctalp.
+Tartsd a joystickot: az app körülbelül 100 ms-onként frissít, elengedéskor egyszer
+nullát küld. A szervó- és motorjoystickek kölcsönösen tiltják egymást. A PWA
+Kalibrálás szekciója eltávolítva; a firmware `servocal` konzolparancsa megmarad.
+
 ### Lassú, joystickszerű vezérlés: `servojog`
 
 ```text

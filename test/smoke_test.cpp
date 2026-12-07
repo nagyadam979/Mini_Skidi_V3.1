@@ -65,7 +65,7 @@ void reset() {
   stopCause = evlog::Other; guardReason = evlog::Fault;
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
-  telnetConnected = wifiDisconnectSeen = bleMotionActive = false;
+  telnetConnected = wifiDisconnectSeen = bleMotionActive = driveJogActive = false;
   wifiEventsRegistered = false;
 #ifdef MINI_SKIDI_BLE_CONSOLE
   monitorRequested = monitorActive = false;
@@ -335,6 +335,45 @@ void motorDriverTests() {
   serviceSafety(); assert(!faultPending() && observedFaultEvents == 1);
 }
 
+void driveJogTests() {
+  // Signed values map proportionally to duty and use the existing motor ramp.
+  reset(); command("drivejog 50 -25 100");
+  assert(leftMotor.isActive() && rightMotor.isActive() && armMotor.isActive());
+  clockMs = 25; serviceSafety();
+  assert(pinDuty[smoke::PIN_LEFT_IN1] == 63 && pinDuty[smoke::PIN_RIGHT_IN2] == 31 &&
+         pinDuty[smoke::PIN_ARM_IN1] == 127);
+  clockMs = 50; serviceSafety();
+  assert(pinDuty[smoke::PIN_LEFT_IN1] == 127 && pinDuty[smoke::PIN_RIGHT_IN2] == 63 &&
+         pinDuty[smoke::PIN_ARM_IN1] == 255);
+
+  // Direction reversal takes the existing dead time, but no 1000 ms cooldown.
+  clockMs = 60; command("drivejog -50 0 0");
+  assert(leftMotor.isActive() && pinAttached[smoke::PIN_LEFT_IN2] && !pinAttached[smoke::PIN_LEFT_IN1]);
+  assert(!rightMotor.isActive() && !armMotor.isActive());
+  clockMs = 100; command("drivejog 0 0 0"); stopped();
+
+  // A missing refresh kills every drive output at 300 ms (before MotionLimitMs).
+  reset(); command("drivejog 100 100 100", ConsoleSource::Ble);
+  assert(bleMotionActive);
+  clockMs = 200; command("drivejog 100 100 100", ConsoleSource::Ble);
+  clockMs = 499; serviceSafety(); assert(anyMotorActive());
+  clockMs = 500; serviceSafety(); stopped(); assert(!bleMotionActive && !driveJogActive);
+
+  // Stop all and BLE link loss release drivejog immediately.
+  reset(); command("drivejog 100 0 0", ConsoleSource::Ble); command("stop all"); stopped();
+#ifdef MINI_SKIDI_BLE_CONSOLE
+  reset(); command("drivejog 0 -80 0", ConsoleSource::Ble);
+  ble_console::testInbox.endSession(); serviceSafety(); stopped();
+#endif
+
+  // Servo signals and drivejog are mutually exclusive in both directions.
+  reset(); command("servo bucket 90"); command("drivejog 100 0 0");
+  assert(bucketServo.isActive() && !anyMotorActive());
+  reset(); command("drivejog 0 0 100"); command("servojog 20 0");
+  assert(anyMotorActive() && !anyServoActive());
+  reset(); command("drivejog 101 0 0"); stopped(); assert(attachCalls == 0);
+}
+
 
 void levelProbeTests() {
   // The PWM path must enable the pad input buffer, or every pad readback lies.
@@ -561,40 +600,39 @@ void servoJogTests() {
   command("stop all"); stopped();
 
   // Deadman and hold: 500 ms after the last accepted jog the target rate is 0 (eased stop), the
-  // signal stays on and holds the position, and it is released 3000 ms after the last jog.
-  static_assert(smoke::SERVO_JOG_HOLD_MS == 500 && smoke::SERVO_JOG_IDLE_RELEASE_MS == 3000, "expected values assume 500/3000 ms");
+  // signal stays on and holds the position, and it is released at the configured idle deadline.
+  static_assert(smoke::SERVO_JOG_HOLD_MS == 500, "expected value assumes the 500 ms deadman");
   reset(); command("servojog 50 0");
+  clockMs = 400; command("servojog 0 0");
   clockMs = 499; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
-  assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") == 90000 + 14970 - 1875);
-  clockMs = 500; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin]); // Deadman: no release.
-  clockMs = 624; serviceSafety(); assert(estimateMdeg("bucket") < 105000); // Still easing down (125 ms).
-  clockMs = 625; serviceSafety(); assert(estimateMdeg("bucket") == 105000 && pinDuty[kBucketPin] == dutyFor(105000));
-  clockMs = 2999; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin] && pinDuty[kBucketPin] == dutyFor(105000));
-  assert(drainJog().empty() && estimateMdeg("bucket") == 105000);
-  clockMs = 3000; serviceSafety(); stopped(); assert(allOutputsReleased() && pinAttached[kBucketPin] == false);
-  assert(drainJog() == "JOG bucket released at 105.0 deg\n" && estimateMdeg("bucket") == 105000);
+  assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") < 102000);
+  clockMs = 525; serviceSafety(); assert(estimateMdeg("bucket") == 102000 && pinDuty[kBucketPin] == dutyFor(102000));
+  clockMs = 899; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin] && pinDuty[kBucketPin] == dutyFor(102000));
+  assert(drainJog().empty() && estimateMdeg("bucket") == 102000);
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(allOutputsReleased() && pinAttached[kBucketPin] == false);
+  assert(drainJog() == "JOG bucket released at 102.0 deg\n" && estimateMdeg("bucket") == 102000);
   // A late loop integrates neither past the deadman (rate 0) nor the release.
-  reset(); command("servojog 50 0"); clockMs = 499; serviceSafety(); clockMs = 5000; serviceSafety(); stopped();
-  assert(estimateMdeg("bucket") == 105000);
+  reset(); command("servojog 50 0"); clockMs = 400; command("servojog 0 0"); clockMs = 499; serviceSafety(); clockMs = 5000; serviceSafety(); stopped();
+  assert(estimateMdeg("bucket") == 102000);
   // The held position keeps the same pulse: no drift, no peripheral writes after the stop.
-  reset(); command("servojog 50 0"); clockMs = 700; serviceSafety(); assert(pinDuty[kBucketPin] == dutyFor(105000));
+  reset(); command("servojog 50 0"); clockMs = 400; command("servojog 0 0"); clockMs = 700; serviceSafety(); assert(pinDuty[kBucketPin] == dutyFor(102000));
   {
     unsigned writes = 0; const int before = pinDuty[kBucketPin];
-    for (clockMs = 701; clockMs < 3000; clockMs += 3) { serviceSafety(); writes += pinDuty[kBucketPin] != before; }
-    assert(writes == 0 && estimateMdeg("bucket") == 105000 && bucketServo.isJogging());
+    for (clockMs = 701; clockMs < 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; clockMs += 3) { serviceSafety(); writes += pinDuty[kBucketPin] != before; }
+    assert(writes == 0 && estimateMdeg("bucket") == 102000 && bucketServo.isJogging());
   }
-  // 0% holds the position (signal stays on) until 3000 ms after that last command.
+  // 0% stops the rate and keeps the signal on through the configured idle hold.
   reset(); command("servojog 50 0"); clockMs = 200; command("servojog 0 0");
   assert(bucketServo.isJogging() && !forkServo.isActive());
-  clockMs = 699; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 96000);
+  clockMs = 375; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 96000);
   assert(pinDuty[kBucketPin] == dutyFor(96000));
-  clockMs = 700; serviceSafety(); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(96000));
-  clockMs = 3199; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 3200; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 96000);
+  clockMs = 200 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(96000));
+  clockMs = 200 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 96000);
   // Idle servos are not engaged by 0%, and status keeps its format.
   reset(); command("servojog 0 0"); stopped(); assert(attachCalls == 0);
   command("servojog 10 0"); clockMs = 500; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 3000; serviceSafety(); stopped();
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
   Serial.output.clear(); printStatus(); for (int i = 0; i < 120; ++i) Console.flush();
   assert(Serial.output.find("  servo bucket: signal off, last signal=93.000 deg/1516 us (not measured), GPIO1") != std::string::npos);
   assert(Serial.output.find("  servo fork: signal off, last signal=0.000 deg/0 us (position unknown), GPIO0") != std::string::npos);
@@ -606,54 +644,52 @@ void servoJogTests() {
   assert(drainJog() == "JOG bucket engaged\n");
   clockMs = 899; serviceSafety(); assert(bucketServo.isJogging() && drainJog().empty());
   clockMs = 900; serviceSafety(); assert(bucketServo.isJogging()); // Deadman only, no release.
-  clockMs = 3399; serviceSafety(); assert(bucketServo.isJogging() && drainJog().empty());
-  clockMs = 3400; serviceSafety(); stopped();
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging() && drainJog().empty());
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
   assert(drainJog() == "JOG bucket released at 100.8 deg\n");
   // Every accepted servojog refreshes both engaged servos, including one held at 0%.
   reset(); command("servojog 20 20"); clockMs = 300; command("servojog 0 20");
   clockMs = 500; serviceSafety(); assert(bucketServo.isJogging() && forkServo.isJogging());
+  assert(estimateMdeg("bucket") == 90000 + 3600 && estimateMdeg("fork") == 45000 + 5700);
   clockMs = 799; serviceSafety(); assert(bucketServo.isJogging() && forkServo.isJogging());
-  clockMs = 1000; serviceSafety(); assert(bucketServo.isJogging() && forkServo.isJogging());
-  // The fork's rate expired at 800 ms (eased to a stop), the bucket was held at 0% since 300 ms.
-  assert(estimateMdeg("bucket") == 90000 + 3600 && estimateMdeg("fork") == 45000 + 3600 + 6000);
-  clockMs = 3299; serviceSafety(); assert(bucketServo.isJogging() && forkServo.isJogging());
-  clockMs = 3300; serviceSafety(); stopped();
-  assert(estimateMdeg("bucket") == 90000 + 3600 && estimateMdeg("fork") == 45000 + 3600 + 6000);
+  // The bucket has stopped at 0% since 300 ms; the fork eases down after its 800 ms deadman.
+  clockMs = 300 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging() && forkServo.isJogging());
+  clockMs = 300 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
+  assert(estimateMdeg("bucket") == 90000 + 3600 && estimateMdeg("fork") == 45000 + 9600);
   // Invalid arguments never extend or change a running jog.
-  reset(); command("servojog 50 0"); clockMs = 400; command("servojog 50 101");
+  reset(); command("servojog 50 0"); clockMs = 400; command("servojog 0 0"); command("servojog 50 101");
   clockMs = 500; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 2999; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 3000; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 105000);
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging());
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 102000);
   // The deadlines also hold across millis() wrap.
   reset(); clockMs = UINT32_MAX - 200; command("servojog 50 0");
-  clockMs = 298; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 299; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 90000 + 15000 - 1875); // Deadman instant.
-  clockMs = 1000; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 105000);
-  clockMs = 2798; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 2799; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 105000);
+  clockMs = 100; command("servojog 0 0");
+  clockMs = 600; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 99030);
+  clockMs = 100 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging());
+  clockMs = 100 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 99030);
 
   // Re-engage after release: same estimate, no jump, no rest.
-  reset(); jogFor("servojog 100 0", 500); clockMs += 500; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 3399; serviceSafety(); assert(bucketServo.isJogging());
-  clockMs = 3400; serviceSafety(); stopped(); // Last command at 400 ms; released 3000 ms later.
-  // 60 deg/s until the 900 ms deadman, eased up and down: 54 deg, as the rates are symmetric.
-  assert(estimateMdeg("bucket") == 90000 + 54000);
+  reset(); jogFor("servojog 100 0", 500);
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging());
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
+  // The shortened idle interval releases during the eased stop; the estimate is retained.
+  assert(estimateMdeg("bucket") == 139200);
   drainOutput(); attachCalls = 0; command("servojog 10 0");
-  assert(bucketServo.isJogging() && attachCalls == 1 && pinDuty[kBucketPin] == dutyFor(144000));
-  assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") == 144000);
+  assert(bucketServo.isJogging() && attachCalls == 1 && pinDuty[kBucketPin] == dutyFor(139200));
+  assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") == 139200);
   clockMs += 1; serviceSafety(); command("stop all"); stopped();
   // The plain command keeps its 1 s rest after a jog release.
-  reset(); command("servojog 50 0"); clockMs = 3000; serviceSafety(); stopped();
-  clockMs = 3999; command("servo bucket 60"); stopped();
-  clockMs = 4000; command("servo bucket 60"); assert(bucketServo.isActive() && !bucketServo.isJogging());
-  clockMs = 4000 + 1000; serviceSafety(); stopped();
+  reset(); command("servojog 50 0"); clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS + 999; command("servo bucket 60"); stopped();
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS + 1000; command("servo bucket 60"); assert(bucketServo.isActive() && !bucketServo.isJogging());
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS + 2000; serviceSafety(); stopped();
   // A plain command also sets the estimate that a later jog starts from.
   clockMs += 1000; command("servo bucket 30"); assert(bucketServo.isActive());
   clockMs += 600; serviceSafety(); clockMs += 400; serviceSafety(); stopped();
   command("servojog 10 0"); assert(pinDuty[kBucketPin] == dutyFor(30000)); command("stop all");
   // A plain `servo` command while a jog is held is rejected (the held jog is not interrupted).
-  reset(); command("servojog 50 0"); clockMs = 1000; serviceSafety();
-  command("servo bucket 60"); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(105000));
+  reset(); command("servojog 50 0"); clockMs = 400; command("servojog 0 0"); clockMs = 700; serviceSafety();
+  command("servo bucket 60"); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(102000));
   command("servo bucket off"); stopped(); // `servo off` releases a held jog at once.
 
   // First engagement uses the per-servo default start estimate.
@@ -681,13 +717,13 @@ void servoJogTests() {
   serviceSafety(); stopped();
 
   // BLE: a jog is a BLE motion; its rate deadman equals the BLE signal limit (500 ms), the held
-  // position stays a BLE motion (link loss still stops it) until the 3000 ms release.
+  // position stays a BLE motion (link loss still stops it) until the configured idle release.
   reset(); command("servojog 50 0", ConsoleSource::Ble);
   assert(bleMotionActive && bucketServo.isJogging());
   clockMs = 499; serviceSafety(); assert(bleMotionActive);
   clockMs = 500; serviceSafety(); assert(bleMotionActive && bucketServo.isJogging());
-  clockMs = 2999; serviceSafety(); assert(bleMotionActive && bucketServo.isJogging());
-  clockMs = 3000; serviceSafety(); stopped(); assert(!bleMotionActive);
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bleMotionActive && bucketServo.isJogging());
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(!bleMotionActive);
   reset(); command("servojog 0 0", ConsoleSource::Ble); assert(!bleMotionActive); // Nothing engaged.
 
   // Mutual exclusion with DC motors and plain servo commands.
@@ -717,10 +753,10 @@ void servoJogTests() {
     reset(); command(bad); stopped(); assert(attachCalls == 0);
     assert(drainOutput().find("Command rejected") != std::string::npos && estimateMdeg("bucket") == 0);
   }
-  reset(); command("servojog 20 0"); clockMs = 200; command("servojog 20 200"); command("servojog x");
+  reset(); command("servojog 20 0"); clockMs = 400; command("servojog 0 0"); command("servojog 20 200"); command("servojog x");
   assert(bucketServo.isJogging() && !forkServo.isActive()); // Rejected lines leave the running jog alone.
-  clockMs = 600; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 96000);
-  clockMs = 3000; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 96000);
+  clockMs = 600; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 94800);
+  clockMs = 400 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 94800);
   reset(); command("servojog 10 200"); assert(drainOutput().find("Command rejected") != std::string::npos);
 
   // LEDC failures latch and stop jogging; the pulse is only written when the duty changes.
@@ -749,8 +785,9 @@ std::string cal(const char* text);
 
 void servoJogEasingTests() {
   static_assert(smoke::SERVO_JOG_MAX_DPS == 60 && smoke::SERVO_JOG_ACCEL_DPS2 == 240 &&
-                smoke::SERVO_JOG_MIN_STEP_COUNTS == 16 && smoke::SERVO_JOG_HOLD_MS == 500 &&
-                smoke::SERVO_JOG_IDLE_RELEASE_MS == 3000, "expected values assume the default constants");
+                smoke::SERVO_JOG_MIN_STEP_COUNTS == 2 && smoke::SERVO_JOG_HOLD_MS == 500 &&
+                smoke::SERVO_JOG_IDLE_RELEASE_MS >= 1000U * smoke::SERVO_JOG_MAX_DPS / smoke::SERVO_JOG_ACCEL_DPS2 + 300U,
+                "idle release must allow easing and a hold");
   auto est = [] { return static_cast<long>(bucketServo.estimateMdeg()); };
   auto pwmWrites = [] { unsigned n = 0; for (const auto& event : electricalEvents) n += event == "pwm"; return n; };
   std::vector<long> e;  // e[t]: bucket estimate after t ms of the current scenario
@@ -821,13 +858,14 @@ void servoJogEasingTests() {
   assert(velocity(401) >= 59 && velocity(401) <= 60 && velocity(800) == 30);
   for (size_t t = 402; t <= 800; ++t) assert(velocity(t - 1) - velocity(t) <= 2 && velocity(t) >= 30);
 
-  // Deadband-friendly duty: a move of less than 3 counts is not written while moving.
+  // Deadband-friendly duty: a move below the 2-count threshold is not written while moving.
   begin("servojog 1 0"); run("servojog 1 0", 480);  // 0.6 deg/s: ~0.29 deg = 1.3 counts in 480 ms.
   assert(pwmWrites() == 0 && pinDuty[kBucketPin] == dutyFor(90000));
-  run(nullptr, 450);  // Last command at 400 ms: deadman at 900 ms, rate eased to 0: one exact write.
-  assert(pinDuty[kBucketPin] == dutyFor(est()) && est() > 90000 && pwmWrites() <= 1);
+  run("servojog 0 0", 1);  // Explicit zero target eases to a stop before the idle release.
+  run(nullptr, smoke::SERVO_JOG_IDLE_RELEASE_MS - 2);
+  assert(pinDuty[kBucketPin] == dutyFor(est()) && est() > 90000 && pwmWrites() == 1);
   assert(bucketServo.isJogging());
-  // Faster: every rewrite moves the pulse by at least 3 counts; the pulse never lags 3 counts or more.
+  // Faster: every rewrite moves the pulse by at least the configured 2 counts; the pulse never lags 3 counts or more.
   begin("servojog 5 0"); run("servojog 5 0", 2000);
   {
     unsigned writes = 0;
@@ -835,9 +873,10 @@ void servoJogEasingTests() {
       if (d[t] != d[t - 1]) { ++writes; assert(std::abs(d[t] - d[t - 1]) >= static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS)); }
       assert(std::abs(d[t] - dutyFor(e[t])) < static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS) + 1);
     }
-    assert(pwmWrites() == writes && writes >= 1 && writes <= 3);  // 3 deg/s = 13.6 counts/s: ~1-2 writes of 16 counts.
+    assert(pwmWrites() == writes && writes >= 12 && writes <= 14);  // About 27 counts over 2 s, in 2-count steps.
   }
-  run(nullptr, 1000);  // Deadman, eased stop: the exact value is written.
+  run("servojog 0 0", 1);  // Explicit zero target eases to a stop before idle release.
+  run(nullptr, smoke::SERVO_JOG_IDLE_RELEASE_MS - 2);
   assert(pinDuty[kBucketPin] == dutyFor(est()));
 
   // The held position at 0% target does not drift and does not touch the peripheral.
@@ -849,18 +888,16 @@ void servoJogEasingTests() {
   assert(pwmWrites() == 0 && e.back() == e[700] && pinDuty[kBucketPin] == dutyFor(e[700]) && bucketServo.isJogging());
   assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
 
-  // Rate deadman: with no refresh the target rate drops to 0 after 500 ms (eased stop), the
-  // signal stays attached and holds, then it is released 3000 ms after the last command.
-  begin("servojog 100 0"); run(nullptr, 800);
+  // With no refresh, the target rate drops after 500 ms; the signal remains attached until idle release.
+  begin("servojog 100 0"); run(nullptr, smoke::SERVO_JOG_IDLE_RELEASE_MS - 1);
   assert(velocity(499) == 60 && velocity(500) == 60 && velocity(520) <= 56 && velocity(520) >= 54);
-  assert(velocity(749) <= 1 && velocity(751) == 0 && e[800] == 90000 + 60 * 500 - 0);  // 7.5 deg lost up, regained down.
-  assert(bucketServo.isJogging() && pinAttached[kBucketPin] && pinDuty[kBucketPin] == dutyFor(e[800]));
-  run(nullptr, 2199); assert(bucketServo.isJogging() && pinAttached[kBucketPin]); // t = 2999 ms
-  run(nullptr, 1); stopped(); assert(!pinAttached[kBucketPin] && e.back() == e[800]);
-  // Refreshing within the 500 ms keeps the rate; the 3 s hold restarts from the last refresh.
+  assert(velocity(549) >= 47 && velocity(549) <= 49);
+  assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
+  run(nullptr, 1); stopped(); assert(!pinAttached[kBucketPin]);
+  // Refreshing within the 500 ms keeps the rate; the idle hold restarts from the last refresh.
   begin("servojog 100 0"); run("servojog 100 0", 450, 450); run("servojog 100 0", 450, 450);
   assert(velocity(900) == 60);
-  run(nullptr, 2549); assert(bucketServo.isJogging());  // Last command at 450 ms: released at 3450 ms.
+  run(nullptr, smoke::SERVO_JOG_IDLE_RELEASE_MS - 450 - 1); assert(bucketServo.isJogging());
   run(nullptr, 1); stopped();
 
   // Engaging again within the hold does not jump: no rewrite, and it moves on from the same pulse.
@@ -906,13 +943,13 @@ void servoJogEasingTests() {
   assert(est() == 90000 + 18000 && cal("servocal bucket max") == "CAL bucket max=106\n");
   assert(bucketServo.maxAngle() == 106 && est() == 106000 && pinDuty[kBucketPin] == dutyFor(106000));
 
-  // Immediate releases while the position is merely held (rate 0, well inside the 3 s).
+  // Immediate releases while the position is merely held (rate 0, before the idle deadline).
   auto held = [&](const char* text) {
-    reset(); command(text); clockMs = 1000; serviceSafety();
+    reset(); command(text); clockMs = 400; command("servojog 0 0"); clockMs = 700; serviceSafety();
     assert(bucketServo.isJogging() && forkServo.isJogging() && pinAttached[kBucketPin] && pinAttached[kForkPin]);
-    assert(estimateMdeg("bucket") == 105000 && estimateMdeg("fork") == 45000 + 15000);
+    assert(estimateMdeg("bucket") == 102000 && estimateMdeg("fork") == 57000);
   };
-  held("servojog 50 50"); command("stop all"); stopped(); assert(estimateMdeg("bucket") == 105000);
+  held("servojog 50 50"); command("stop all"); stopped(); assert(estimateMdeg("bucket") == 102000);
   held("servojog 50 50"); command("servo bucket off");
   assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[kBucketPin]); command("servo fork off"); stopped();
   held("servojog 50 50"); faultPinValue = LOW; serviceSafety(); stopped();
@@ -922,12 +959,12 @@ void servoJogEasingTests() {
   command("servo bucket 60"); assert(bucketServo.isJogging());  // Plain servo command rejected, jog kept.
   command("stop all"); stopped();
   reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
-  command("servojog 50 50"); clockMs = 1000; serviceSafety(); assert(anyServoActive());
+  command("servojog 50 50"); clockMs = 500; serviceSafety(); assert(anyServoActive());
   ArduinoOTA.start(); stopped();
-  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); clockMs = 1000; serviceSafety();
+  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); clockMs = 500; serviceSafety();
   assert(bucketServo.isJogging()); WiFi.state = 0; serviceSafety(); stopped();
   // An LEDC failure on the exact hold write latches and releases.
-  reset(); command("servojog 50 0"); clockMs = 300; serviceSafety(); failWrite = true;
+  reset(); command("servojog 50 0"); clockMs = 300; command("servojog 0 0"); failWrite = true;
   clockMs = 700; serviceSafety(); assert(ledcFailureLatched); stopped();
 }
 
@@ -1078,8 +1115,9 @@ void servoCalTests() {
   assert(out == "CAL bucket reset\n" && bucketServo.isJogging() && !bucketServo.isCalibrated());
   command("stop all");
   // The jog deadlines keep running: calibrating does not extend them.
-  reset(); command("servojog 10 0"); clockMs = 300; command("servocal bucket min"); clockMs = 2999; serviceSafety();
-  assert(bucketServo.isJogging()); clockMs = 3000; serviceSafety(); stopped();
+  reset(); command("servojog 10 0"); clockMs = 300; command("servocal bucket min");
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; serviceSafety(); assert(bucketServo.isJogging());
+  clockMs = smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
   // BLE-originated calibration is accepted like a USB one.
   reset(); command("servojog 10 0", ConsoleSource::Ble);
   command("servocal bucket min", ConsoleSource::Ble); assert(bucketServo.minAngle() == 92);
@@ -1301,7 +1339,7 @@ void eventLogJogTests() {
   assert(jogs[1].a == -30 * 256 + 251 && jogs[1].b == 100 && jogs[1].tag == evlog::NotBle);
   assert((jogs[1].a >> 8) == -30 && static_cast<int8_t>(jogs[1].a & 0xff) == -5);
   assert(jogs[2].a == 100 && jogs[2].b == 70);
-  clockMs = 49 + 70 + 3000; serviceSafety(); stopped();
+  clockMs = 49 + 70 + smoke::SERVO_JOG_IDLE_RELEASE_MS; serviceSafety(); stopped();
   clockMs += 70000; command("servojog 10 0");
   jogs = logOf(evlog::Jog);
   assert(jogs.size() == 4 && static_cast<uint16_t>(jogs[3].b) == 65535);  // 73070 ms saturates.
@@ -1335,19 +1373,19 @@ void eventLogJogTests() {
   assert(rejects.size() == 1 && rejects[0].tag == evlog::Fail && rejects[0].a == 10 && logOf(evlog::Jog).size() == 1);
 
   // Engage, deadman, eased stop to rate 0 and the idle release with its duty summary, in order.
-  reset(); command("servojog 50 0");
+  reset(); command("servojog 1 0");
   for (clockMs = 1; clockMs <= 4000; ++clockMs) serviceSafety();
   stopped();
   auto engage = logOf(evlog::Engage), deadman = logOf(evlog::Deadman), rate0 = logOf(evlog::Rate0);
   auto release = logOf(evlog::Release), summary = logOf(evlog::Summary);
   assert(engage.size() == 1 && engage[0].tag == 0 && engage[0].a == 900 && engage[0].ms == 0);
-  assert(deadman.size() == 1 && deadman[0].tag == 0 && deadman[0].a == 50 && deadman[0].b == 500 && deadman[0].ms == 500);
-  assert(rate0.size() == 1 && rate0[0].tag == 0 && rate0[0].b > 500 && rate0[0].ms > deadman[0].ms && rate0[0].ms < 3000);
-  assert(release.size() == 1 && release[0].tag == (0 | (evlog::Idle << 1)) && release[0].ms == 3000 && release[0].a == rate0[0].a);
-  assert(summary.size() == 1 && summary[0].tag == 0 && summary[0].a > 0 && summary[0].b > 0 && summary[0].ms == 3000);
+  assert(deadman.size() == 1 && deadman[0].tag == 0 && deadman[0].a == 1 && deadman[0].b == 500 && deadman[0].ms == 500);
+  assert(rate0.size() == 1 && rate0[0].tag == 0 && rate0[0].b > 500 && rate0[0].ms > deadman[0].ms && rate0[0].ms < smoke::SERVO_JOG_IDLE_RELEASE_MS);
+  assert(release.size() == 1 && release[0].tag == (0 | (evlog::Idle << 1)) && release[0].ms == smoke::SERVO_JOG_IDLE_RELEASE_MS && release[0].a == rate0[0].a);
+  assert(summary.size() == 1 && summary[0].tag == 0 && summary[0].a > 0 && summary[0].b > 0 && summary[0].ms == smoke::SERVO_JOG_IDLE_RELEASE_MS);
   assert(logOf(evlog::Limit).empty() && logOf(evlog::JogRej).empty());
   // The same servo jogged again within the engagement does not repeat the deadman or the release.
-  reset(); command("servojog 50 0"); clockMs = 700; serviceSafety(); clockMs = 800; serviceSafety();
+  reset(); command("servojog 50 0"); clockMs = 400; serviceSafety(); clockMs = 500; serviceSafety();
   assert(logOf(evlog::Deadman).size() == 1 && logOf(evlog::Release).empty());
 
   // Limit: logged once when the end stop is reached, not on every tick while pushing against it.
@@ -1441,13 +1479,15 @@ void eventLogPersistTests() {
   reset(); setup(); loop();
   command("servojog 50 0");
   for (clockMs = 20; clockMs <= 2980; clockMs += 20) {
+    if (clockMs % 400 == 0) command("servojog 50 0");
     loop();
     assert(bucketServo.isActive() && Preferences::blobPuts == 0);
   }
-  assert(clockMs - eventLog.lastEventMs > smoke::SERVO_LOG_SAVE_QUIET_MS);  // The quiet condition alone would have saved.
-  clockMs = 3010; loop(); assert(!anyServoActive() && Preferences::blobPuts == 0);  // Released, but the release is a fresh event.
-  clockMs = 5000; loop(); assert(Preferences::blobPuts == 0);
-  clockMs = 5010; loop(); assert(Preferences::blobPuts == 1 && !eventLog.dirty);
+  assert(clockMs - eventLog.lastEventMs <= smoke::SERVO_LOG_SAVE_QUIET_MS);  // Jog keepalives keep both deadlines fresh.
+  clockMs = 400 * 7 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; loop(); assert(anyServoActive());
+  clockMs = 400 * 7 + smoke::SERVO_JOG_IDLE_RELEASE_MS; loop(); assert(!anyServoActive() && Preferences::blobPuts == 0);  // Release is a fresh event.
+  clockMs = eventLog.lastEventMs + smoke::SERVO_LOG_SAVE_QUIET_MS - 1; loop(); assert(Preferences::blobPuts == 0);
+  ++clockMs; loop(); assert(Preferences::blobPuts == 1 && !eventLog.dirty);
   clockMs = 60000; loop(); assert(Preferences::blobPuts == 1);  // Unchanged: not rewritten.
   reset(); setup(); loop(); wirelessReady = true; WiFi.state = WL_CONNECTED; otaInProgress = true;
   clockMs = 6000; loop(); assert(Preferences::blobPuts == 0);  // OTA counts as busy.
@@ -1621,10 +1661,13 @@ void eventLogSessionTests() {
   reset(); setup(); loop();
   jogFor("servojog 30 0", 1500, 100, 20);
   command("servojog 0 0");
-  for (clockMs += 20; clockMs < 4700; clockMs += 20) loop();  // The servo is released 3 s after the last command.
-  assert(!anyServoActive() && Preferences::blobPuts == 0);
-  for (; clockMs < 7000; clockMs += 20) loop();
-  assert(Preferences::blobPuts == 1 && !eventLog.dirty);
+  const uint32_t releaseAt = clockMs + smoke::SERVO_JOG_IDLE_RELEASE_MS;
+  for (clockMs += 20; clockMs < releaseAt; clockMs += 20) loop();
+  assert(anyServoActive());
+  for (; clockMs < 7000; clockMs += 20) loop();  // Idle release is followed by the quiet save.
+  assert(!anyServoActive());
+  assert(Preferences::blobPuts == 1);
+  assert(!eventLog.dirty);
   const uint32_t savedTotal = eventLog.total;
   const std::vector<uint8_t> flash = Preferences::blobs["log"];  // Power is cut here: only this survives.
   rebootLog();
@@ -1671,24 +1714,24 @@ void bleJogTests() {
   // A monitor request stops the jog at once, so the transition does not wait for the hold time.
   bleCommand("monitor on"); assert(monitorRequested && monitorActive && !anyServoActive()); stopped();
 
-  // While the jog only holds its position (rate 0, inside the 3000 ms), link loss, a stop request
+  // While the jog holds a settled position inside the idle interval, link loss, a stop request
   // and a monitor transition still release at once.
   reset(); setup(); loop();
-  bleCommand("servojog 50 50"); clockMs = 1000; loop();
+  bleCommand("servojog 50 50"); clockMs = 400; bleCommand("servojog 0 0"); clockMs = 700; loop();
   assert(bucketServo.isJogging() && forkServo.isJogging() && bleMotionActive && pinAttached[kBucketPin]);
   ble_console::testInbox.endSession(); ble_console::testInbox.beginSession();
   loop(); stopped(); assert(!bleMotionActive);
-  bleCommand("servojog 50 0"); clockMs = 2000; loop(); assert(bucketServo.isJogging());
+  bleCommand("servojog 50 0"); clockMs = 1100; bleCommand("servojog 0 0"); clockMs = 1400; loop(); assert(bucketServo.isJogging());
   ble_console::testInbox.requestStop(); loop(); stopped();
   reset(); setup(); loop();
-  bleCommand("servojog 50 0"); clockMs = 1000; loop(); assert(bucketServo.isJogging() && bleMotionActive);
+  bleCommand("servojog 50 0"); clockMs = 400; bleCommand("servojog 0 0"); clockMs = 700; loop(); assert(bucketServo.isJogging() && bleMotionActive);
   bleCommand("monitor on"); assert(monitorRequested && monitorActive && !anyServoActive()); stopped();
-  // A BLE jog is released 3000 ms after its last command; a 200 ms `servojog 0 0` keepalive extends the hold.
+  // A BLE jog's 200 ms `servojog 0 0` keepalive extends the configured idle deadline.
   reset(); setup(); loop();
   bleCommand("servojog 50 0");
   for (clockMs = 200; clockMs <= 6000; clockMs += 200) { bleCommand("servojog 0 0"); loop(); assert(bucketServo.isJogging() && bleMotionActive); }
-  clockMs = 6000 + 2999; loop(); assert(bucketServo.isJogging());
-  clockMs = 6000 + 3000; loop(); stopped(); assert(!bleMotionActive);
+  clockMs = 6000 + smoke::SERVO_JOG_IDLE_RELEASE_MS - 1; loop(); assert(bucketServo.isJogging());
+  clockMs = 6000 + smoke::SERVO_JOG_IDLE_RELEASE_MS; loop(); stopped(); assert(!bleMotionActive);
 }
 
 void eventLogBleTests() {
@@ -2068,7 +2111,7 @@ int main() {
   for (const char* frame : {"motor left forward 20 501", "motor arm up 20 1000", "level right forward 500"}) {
     reset(); command(frame, ConsoleSource::Ble); stopped(); assert(attachCalls == 0);
   }
-  for (const char* frame : {"motor left forward 20 500", "motor arm up", "servo bucket 90"}) {  // servojog holds 3000 ms; see servoJogTests
+  for (const char* frame : {"motor left forward 20 500", "motor arm up", "servo bucket 90"}) {  // servojog hold timing is covered in servoJogTests
     reset(); command(frame, ConsoleSource::Ble);
     assert(!allOutputsReleased() && bleMotionActive);
     clockMs = 499; serviceSafety(); assert(!allOutputsReleased());
@@ -2122,9 +2165,10 @@ int main() {
   watchdog.connect(UINT32_MAX - 100);  // millis() wrap
   assert(!watchdog.expired(limit - 101, false) && watchdog.expired(limit - 100, false));
   servoJogTests();
+  driveJogTests();
   servoJogEasingTests();
   servoCalTests();
   eventLogTests();
-  std::cout << "PASS: real firmware parser, ramp/deadlines, servojog easing/deadman/hold/limits, servocal calibration and persistence, event log, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
+  std::cout << "PASS: real firmware parser, ramp/deadlines, drivejog mapping/deadman/reversal/stops, servojog easing/deadman/hold/limits, servocal calibration and persistence, event log, cooldown, fault/LEDC failures, WiFi/OTA/TCP, BLE inbox/pulse limits and unauthenticated-link watchdog\n";
 #endif
 }

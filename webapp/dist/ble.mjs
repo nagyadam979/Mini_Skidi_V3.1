@@ -3,17 +3,52 @@ const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const txId = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 const encoder = new TextEncoder();
-const directions = { left: ["forward", "reverse"], right: ["forward", "reverse"], arm: ["up", "down"] };
+export const MOTOR_LEVEL_COUNT = 5;
+export const MOTOR_DUTY_FLOOR_PERCENT = 40;
+export const MOTOR_DEADZONE = 0.08;
+export const DRIVE_PIVOT_TURN_THRESHOLD = 0.95;
+export const DRIVE_PIVOT_FORWARD_LIMIT = 0.45;
 
 export function isAuthenticatedStatus(line) {
   return /^STATUS fault=(clear|ACTIVE), BLE=authenticated,/.test(line);
 }
 
-export function motorCommand(motor, direction) {
-  if (!Object.hasOwn(directions, motor) || !directions[motor].includes(direction)) {
-    throw new Error("Érvénytelen motor vagy irány.");
+const zeroDriveJog = "drivejog 0 0 0";
+export function driveJogCommand(left, right, arm) {
+  if (![left, right, arm].every(Number.isFinite)) throw new Error("Érvénytelen motorsebesség.");
+  const percent = (value) => Math.max(-100, Math.min(100, Math.round(value))) || 0;
+  return `drivejog ${percent(left)} ${percent(right)} ${percent(arm)}`;
+}
+
+export function motorLevel(position, { levels = MOTOR_LEVEL_COUNT, floorPercent = MOTOR_DUTY_FLOOR_PERCENT, deadzone = MOTOR_DEADZONE } = {}) {
+  const value = Number.isFinite(position) ? Math.max(-1, Math.min(1, position)) : 0;
+  const count = Number.isInteger(levels) ? Math.max(1, levels) : MOTOR_LEVEL_COUNT;
+  const floor = Number.isFinite(floorPercent) ? Math.max(1, Math.min(100, floorPercent)) : MOTOR_DUTY_FLOOR_PERCENT;
+  const dead = Number.isFinite(deadzone) ? Math.max(0, Math.min(.99, deadzone)) : MOTOR_DEADZONE;
+  const magnitude = Math.abs(value);
+  if (magnitude <= dead) return 0;
+  const level = Math.min(count, Math.ceil((magnitude - dead) / (1 - dead) * count));
+  const duty = Math.round(floor + (100 - floor) * (level - 1) / Math.max(1, count - 1));
+  return Math.sign(value) * duty;
+}
+
+export function driveMix(x, y) {
+  const axis = (value) => Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+  const turn = axis(x), forward = axis(y);
+  if (Math.abs(turn) >= DRIVE_PIVOT_TURN_THRESHOLD && Math.abs(forward) <= DRIVE_PIVOT_FORWARD_LIMIT) {
+    const pivot = motorLevel(turn);
+    return { left: pivot, right: -pivot };
   }
-  return `motor ${motor} ${direction} 100 250`;
+  let left = Math.max(-1, Math.min(1, forward + turn));
+  let right = Math.max(-1, Math.min(1, forward - turn));
+  if (left * right < 0) {
+    if (Math.abs(left) < Math.abs(right)) left = 0;
+    else if (Math.abs(left) === Math.abs(right)) {
+      if (turn > 0) right = 0;
+      else left = 0;
+    } else right = 0;
+  }
+  return { left: motorLevel(left), right: motorLevel(right) };
 }
 
 export function servoCommand(servo, angle) {
@@ -21,13 +56,6 @@ export function servoCommand(servo, angle) {
     throw new Error("Egész szöget adj meg 0 és 180 fok között.");
   }
   return `servo ${servo} ${angle}`;
-}
-
-export function servoCalCommand(servo, action) {
-  if (!["bucket", "fork"].includes(servo) || !["min", "max", "reset"].includes(action)) {
-    throw new Error("Érvénytelen szervó vagy kalibrálási művelet.");
-  }
-  return `servocal ${servo} ${action}`;
 }
 
 const zeroJog = "servojog 0 0";
@@ -66,23 +94,15 @@ export function parseServoStatus(line) {
   return { servo: head[1], degrees: known ? Number(angle[1]) : null };
 }
 
-// Parses `  servo limits: bucket 2..178 (calibrated), fork 0..90 (default)`.
-export function parseServoLimits(line) {
-  const match = /^\s*servo limits: bucket (\d+)\.\.(\d+) \((calibrated|default)\), fork (\d+)\.\.(\d+) \((calibrated|default)\)/.exec(line);
-  if (!match) return undefined;
-  return {
-    bucket: { min: Number(match[1]), max: Number(match[2]), calibrated: match[3] === "calibrated" },
-    fork: { min: Number(match[4]), max: Number(match[5]), calibrated: match[6] === "calibrated" },
-  };
-}
-
 // Keeps only the latest jog state and writes it every intervalMs while it is
 // non-zero, never with two writes in flight. After release it sends one zero
 // (retried up to maxZeroRetries times if nothing newer was requested) and then
 // goes idle: the firmware releases the servo signal on its own.
-export class JogSender {
+class RefreshSender {
   #client;
   #intervalMs;
+  #makeCommand;
+  #zeroCommand;
   #maxZeroRetries;
   #onSettled;
   #latest;
@@ -94,8 +114,10 @@ export class JogSender {
   #timer;
   #lastStart = -Infinity;
 
-  constructor(client, { intervalMs = 100, maxZeroRetries = 3, onSettled } = {}) {
+  constructor(client, { intervalMs = 100, maxZeroRetries = 3, onSettled, makeCommand, zeroCommand } = {}) {
     this.#client = client;
+    this.#makeCommand = makeCommand;
+    this.#zeroCommand = zeroCommand;
     this.#intervalMs = intervalMs;
     this.#maxZeroRetries = maxZeroRetries;
     this.#onSettled = onSettled;
@@ -105,15 +127,15 @@ export class JogSender {
     return this.#active || this.#zeroOwed || this.#inflight;
   }
 
-  set(bucket, fork) {
+  set(...values) {
     if (this.#closed) return;
     let command;
     try {
-      command = servoJogCommand(bucket, fork);
+      command = this.#makeCommand ? this.#makeCommand(...values) : servoJogCommand(...values);
     } catch {
-      command = zeroJog; // an unusable state must never keep a servo moving
+      command = this.#zeroCommand ?? zeroJog; // invalid input must stop the actuator
     }
-    if (command === zeroJog) {
+    if (command === (this.#zeroCommand ?? zeroJog)) {
       if (!this.#active) return;
       this.#active = false;
       this.#latest = undefined;
@@ -150,7 +172,7 @@ export class JogSender {
       return;
     }
     const zero = this.#zeroOwed;
-    const command = zero ? zeroJog : this.#latest;
+    const command = zero ? (this.#zeroCommand ?? zeroJog) : this.#latest;
     if (!command) return;
     this.#zeroOwed = false;
     this.#lastStart = performance.now();
@@ -189,6 +211,13 @@ export class JogSender {
   close() {
     this.#closed = true;
     this.halt();
+  }
+}
+
+export class JogSender extends RefreshSender {}
+export class DriveJogSender extends RefreshSender {
+  constructor(client, options = {}) {
+    super(client, { ...options, makeCommand: driveJogCommand, zeroCommand: zeroDriveJog });
   }
 }
 

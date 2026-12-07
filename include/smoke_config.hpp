@@ -117,8 +117,11 @@ constexpr uint16_t FORK_MAX_PULSE_US = 2000;
 constexpr uint16_t SERVO_JOG_MAX_DPS = 60;
 constexpr uint16_t SERVO_JOG_HOLD_MS = 500;
 constexpr uint16_t SERVO_JOG_ACCEL_DPS2 = 240;
-constexpr uint8_t SERVO_JOG_MIN_STEP_COUNTS = 16;
-constexpr uint16_t SERVO_JOG_IDLE_RELEASE_MS = 3000;
+constexpr uint8_t SERVO_JOG_MIN_STEP_COUNTS = 2;  // ~0.4 deg: 16 (3.5 deg) made slow motion jump and pause.
+// 550 ms = up to 250 ms eased stop after the app's `servojog 0 0` + 300 ms holding the position
+// (a held servo hums). If the link stalls mid-move, the release comes before the deadman stop;
+// with no pulse the servo simply stops where it is.
+constexpr uint16_t SERVO_JOG_IDLE_RELEASE_MS = 550;
 constexpr uint8_t BUCKET_JOG_START_ANGLE = 90;
 constexpr uint8_t FORK_JOG_START_ANGLE = 45;
 
@@ -151,9 +154,9 @@ static_assert(SERVO_JOG_MAX_DPS > 0 && SERVO_JOG_MAX_DPS <= 1000, "jog rate cap;
 static_assert(SERVO_JOG_HOLD_MS > 100 && SERVO_JOG_HOLD_MS <= 500, "must not exceed ble_console::MotionLimitMs");
 static_assert(SERVO_JOG_ACCEL_DPS2 > 0 && SERVO_JOG_ACCEL_DPS2 <= 10000, "jog acceleration, mdeg/s per ms");
 static_assert(SERVO_JOG_MIN_STEP_COUNTS >= 1 && SERVO_JOG_MIN_STEP_COUNTS <= 20, "jog duty step, LEDC counts");
-static_assert(SERVO_JOG_IDLE_RELEASE_MS >= SERVO_JOG_HOLD_MS + 1000U * SERVO_JOG_MAX_DPS / SERVO_JOG_ACCEL_DPS2 + 100U &&
+static_assert(SERVO_JOG_IDLE_RELEASE_MS >= 1000U * SERVO_JOG_MAX_DPS / SERVO_JOG_ACCEL_DPS2 + 300U &&
               SERVO_JOG_IDLE_RELEASE_MS <= 60000U,
-              "the held position must outlast the deadman and the eased stop");
+              "after a 0% command the eased stop must finish and hold 300 ms before the release");
 static_assert(BUCKET_JOG_START_ANGLE >= BUCKET_MIN_ANGLE && BUCKET_JOG_START_ANGLE <= BUCKET_MAX_ANGLE);
 static_assert(FORK_JOG_START_ANGLE >= FORK_MIN_ANGLE && FORK_JOG_START_ANGLE <= FORK_MAX_ANGLE);
 static_assert(SERVO_CAL_MARGIN_DEG > 0 && SERVO_CAL_MIN_SPAN_DEG > 2 * SERVO_CAL_MARGIN_DEG);

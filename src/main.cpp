@@ -368,9 +368,9 @@ class InteractiveMotor {
   // a meter-readable DC level that also rules out the LEDC channel/timer/routing.
   bool start(const Direction requestedDirection, const uint8_t targetDuty,
              const uint32_t durationMs, const uint32_t nowMs,
-             const bool staticLevel = false) {
+             const bool staticLevel = false, const bool joystick = false) {
     if (ledcFailureLatched || active_ ||
-        (hasStopped_ && static_cast<uint32_t>(nowMs - stoppedAtMs_) <
+        (!joystick && hasStopped_ && static_cast<uint32_t>(nowMs - stoppedAtMs_) <
                             smoke::MOTOR_REST_MS)) {
       Console.printf("Command rejected: %s busy, cooling down, or LEDC fault latched\n", name_);
       return false;
@@ -421,6 +421,8 @@ class InteractiveMotor {
     requestedDirection_ = requestedDirection;
     targetDuty_ = staticLevel ? smoke::PWM_MAX_DUTY : targetDuty;
     currentDuty_ = staticLevel ? smoke::PWM_MAX_DUTY : 0;
+    rampStartDuty_ = currentDuty_;
+    rampStartedAtMs_ = nowMs;
     startedAtMs_ = nowMs;
     durationMs_ = durationMs;
     lastTargetDuty_ = targetDuty_;
@@ -453,8 +455,10 @@ class InteractiveMotor {
       targetSampled_ = true;
       sampleRegisters("target");
     }
-    const uint8_t nextDuty = elapsed >= rampMs_ ? targetDuty_ :
-        static_cast<uint8_t>((static_cast<uint32_t>(targetDuty_) * elapsed) / rampMs_);
+    const uint32_t rampElapsed = static_cast<uint32_t>(nowMs - rampStartedAtMs_);
+    const uint8_t nextDuty = rampElapsed >= rampMs_ ? targetDuty_ :
+        static_cast<uint8_t>(rampStartDuty_ +
+            (static_cast<int32_t>(targetDuty_) - rampStartDuty_) * static_cast<int32_t>(rampElapsed) / rampMs_);
     if (nextDuty != currentDuty_) {
       if (!ledcWrite(activePin_, nextDuty)) {
         ledcFailureLatched = true;
@@ -500,6 +504,24 @@ class InteractiveMotor {
     }
     if (wasActive) printLastPulse("stop");  // Zero/detach completed before diagnostic formatting.
     return ok;
+  }
+
+  bool joystick(int percent, const uint32_t nowMs) {
+    if (percent == 0) return stop();
+    const Direction direction = percent > 0 ? Direction::Forward : Direction::Reverse;
+    const uint8_t duty = static_cast<uint8_t>((static_cast<uint32_t>(std::abs(percent)) * smoke::PWM_MAX_DUTY) / 100U);
+    if (active_ && requestedDirection_ == direction) {
+      startedAtMs_ = nowMs;
+      durationMs_ = ble_console::MotionLimitMs;
+      if (targetDuty_ != duty) {
+        rampStartDuty_ = currentDuty_;
+        rampStartedAtMs_ = nowMs;
+        targetDuty_ = duty;
+      }
+      return true;
+    }
+    if (active_ && !stop()) return false;
+    return start(direction, duty, ble_console::MotionLimitMs, nowMs, false, true);
   }
 
   bool isActive() const { return active_; }
@@ -586,9 +608,11 @@ class InteractiveMotor {
   bool staticLevel_ = false;
   int lastPadActive_ = -1, lastPadIdle_ = -1;
   uint8_t currentDuty_ = 0;
+  uint8_t rampStartDuty_ = 0;
   uint8_t targetDuty_ = 0;
   uint32_t durationMs_ = 0;
   uint32_t startedAtMs_ = 0;
+  uint32_t rampStartedAtMs_ = 0;
   uint16_t rampMs_;
   bool hasStopped_ = false;
   uint32_t stoppedAtMs_ = 0;
@@ -612,6 +636,8 @@ class InteractiveServo {
 
   void beginSafe() { pinMode(pin_, OUTPUT); digitalWrite(pin_, LOW); }
   const char* name() const { return name_; }
+  uint8_t pin() const { return pin_; }
+  uint32_t pulseUs() const { return pulseWidthUs(); }
   uint8_t minAngle() const { return minAngle_; }  // Active (possibly calibrated) limits.
   uint8_t maxAngle() const { return maxAngle_; }
   bool isCalibrated() const { return minAngle_ != absMin_ || maxAngle_ != absMax_; }
@@ -970,6 +996,8 @@ LineInput telnetInput;
 
 enum class ConsoleSource { Usb, Tcp, Ble };
 bool bleMotionActive = false;
+bool driveJogActive = false;
+uint32_t driveJogLastMs = 0;
 
 void IRAM_ATTR onFaultFalling() {
   portENTER_CRITICAL_ISR(&faultMux);
@@ -1017,6 +1045,7 @@ bool stopAll(const char* reason, const uint8_t cause = evlog::Other) {
   const bool armOk = armMotor.stop();
   const bool bucketOk = bucketServo.stop();
   const bool forkOk = forkServo.stop();
+  driveJogActive = false;
   if (reason != nullptr && wasActive) {
     Console.printf("STOP all: %s%s\n", reason,
                    leftOk && rightOk && armOk && bucketOk && forkOk ? "" : " FAILED; reset required");
@@ -1043,6 +1072,7 @@ void printHelp() {
   Console.println("  motor left  forward|reverse [duty_percent] [duration_ms]");
   Console.println("  motor right forward|reverse [duty_percent] [duration_ms]");
   Console.println("  motor arm   up|down         [duty_percent duration_ms]");
+  Console.println("  drivejog <left> <right> <arm> (-100..100), refresh every 100 ms; 300 ms deadman");
   Console.println("  servo bucket|fork <angle>|off; stop all also releases servo signals");
   Console.printf("  Servo limits (default): bucket %u..%u deg, fork %u..%u deg; 1000 ms signal then 1000 ms rest\n",
                  smoke::BUCKET_MIN_ANGLE, smoke::BUCKET_MAX_ANGLE, smoke::FORK_MIN_ANGLE, smoke::FORK_MAX_ANGLE);
@@ -1329,6 +1359,7 @@ bool parseDirection(const char* token, const bool isArm, Direction& direction) {
 }
 
 void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
+  if (driveJogActive) { rejectCommand("stop drivejog before timed motor commands"); return; }
   if (!actuatorStartAllowed()) return;
   if (anyServoActive() && !releaseJoggingServosForMotor()) {
     if (ledcFailureLatched) stopAll("servo release failure", evlog::FaultStop);
@@ -1387,6 +1418,39 @@ void handleMotor(char* const* tokens, const size_t tokenCount, bool fromBle) {
   if (ledcFailureLatched) stopAll("LEDC start failure", evlog::FaultStop);
 }
 
+bool parseSignedPercent(const char* token, int& value);
+
+void handleDriveJog(char* const* tokens, const size_t tokenCount, const bool fromBle) {
+  if (tokenCount != 4) { rejectCommand("use: drivejog <left> <right> <arm> (-100..100)"); return; }
+  int left = 0, right = 0, arm = 0;
+  if (!parseSignedPercent(tokens[1], left) || !parseSignedPercent(tokens[2], right) ||
+      !parseSignedPercent(tokens[3], arm)) {
+    rejectCommand("drivejog values must be integers from -100 to 100");
+    return;
+  }
+  if (left == 0 && right == 0 && arm == 0) {
+    if (!driveJogActive) return;
+    const bool leftOk = leftMotor.stop(), rightOk = rightMotor.stop(), armOk = armMotor.stop();
+    const bool ok = leftOk && rightOk && armOk;
+    driveJogActive = false;
+    if (!ok || ledcFailureLatched) stopAll("drivejog stop failure", evlog::FaultStop);
+    if (fromBle && allOutputsReleased()) bleMotionActive = false;
+    return;
+  }
+  if (!actuatorStartAllowed()) return;
+  if (anyServoActive()) { rejectCommand("release servo signal before drivejog"); return; }
+  if (anyMotorActive() && !driveJogActive) { rejectCommand("release active DC motor before drivejog"); return; }
+  const uint32_t nowMs = millis();
+  if (!leftMotor.joystick(left, nowMs) || !rightMotor.joystick(right, nowMs) ||
+      !armMotor.joystick(arm, nowMs) || ledcFailureLatched) {
+    stopAll("drivejog start failure", evlog::FaultStop);
+    return;
+  }
+  driveJogActive = true;
+  driveJogLastMs = nowMs;
+  if (fromBle) bleMotionActive = true;
+}
+
 // Hardware probe. Holds the active input at a static digital level so a hand
 // multimeter can read the driver input, the driver output and the supply during
 // one pulse. It bypasses LEDC entirely, so a driver that stays dead here cannot
@@ -1421,6 +1485,42 @@ void handleLevel(char* const* tokens, const size_t tokenCount) {
 
 InteractiveServo* selectServo(const char* name) {
   return std::strcmp(name, "bucket") == 0 ? &bucketServo : (std::strcmp(name, "fork") == 0 ? &forkServo : nullptr);
+}
+
+// `servomeasure bucket|fork`: samples the servo pad for 120 ms (blocking, USB diagnostics) and
+// reports what the pin really carries: pulse count, high width and period range in microseconds.
+void handleServoMeasure(char* const* tokens, size_t tokenCount) {
+  InteractiveServo* servo = tokenCount == 2 ? selectServo(tokens[1]) : nullptr;
+  if (servo == nullptr) { rejectCommand("use: servomeasure bucket|fork"); return; }
+  if (!servo->isActive()) { rejectCommand("servo signal is off; start it first (servo <name> <angle>)"); return; }
+#ifdef ESP_PLATFORM
+  const uint8_t pin = servo->pin();
+  enablePadReadback(pin);
+  uint32_t pulses = 0, wMin = UINT32_MAX, wMax = 0, wSum = 0, pMin = UINT32_MAX, pMax = 0;
+  int64_t rise = -1;
+  int last = padLevel(pin);
+  const int64_t start = esp_timer_get_time();
+  for (int64_t now = start; now - start < 120000; now = esp_timer_get_time()) {
+    const int level = padLevel(pin);
+    if (level == last) continue;
+    last = level;
+    if (level) {
+      if (rise >= 0) { const uint32_t p = static_cast<uint32_t>(now - rise); pMin = std::min(pMin, p); pMax = std::max(pMax, p); }
+      rise = now;
+    } else if (rise >= 0) {
+      const uint32_t w = static_cast<uint32_t>(now - rise);
+      ++pulses; wSum += w; wMin = std::min(wMin, w); wMax = std::max(wMax, w);
+    }
+  }
+  Console.printf("MEASURE %s GPIO%u pulses=%lu width_us min=%lu mean=%lu max=%lu period_us min=%lu max=%lu ledc_freq=%lu expected_us=%lu\n",
+                 servo->name(), pin, static_cast<unsigned long>(pulses),
+                 static_cast<unsigned long>(pulses ? wMin : 0), static_cast<unsigned long>(pulses ? wSum / pulses : 0),
+                 static_cast<unsigned long>(wMax), static_cast<unsigned long>(pMax ? pMin : 0),
+                 static_cast<unsigned long>(pMax), static_cast<unsigned long>(ledcReadFreq(pin)),
+                 static_cast<unsigned long>(servo->pulseUs()));
+#else
+  Console.println("MEASURE unsupported on host");
+#endif
 }
 
 void handleServo(char* const* tokens, size_t tokenCount, bool fromBle) {
@@ -1563,6 +1663,7 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
       if (monitorRequested && !enable) monitorStopAttemptedAtMs = millis() - MonitorStopRetryMs;
       monitorRequested = enable;
       CauseScope cause(evlog::MonitorMode);
+      if (driveJogActive) stopAll("monitor transition", evlog::MonitorMode);
       if (bucketServo.isJogging()) bucketServo.stop();  // A transition never waits for a jog hold.
       if (forkServo.isJogging()) forkServo.stop();
       Console.printf("Monitor requested: %s\n", monitorRequested ? "on" : "off");
@@ -1600,6 +1701,10 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
     handleStop(tokens, tokenCount);
     return;
   }
+  if (std::strcmp(tokens[0], "servomeasure") == 0) {
+    handleServoMeasure(tokens, tokenCount);
+    return;
+  }
   if (std::strcmp(tokens[0], "servo") == 0) {
     handleServo(tokens, tokenCount, fromBle);
     return;
@@ -1610,6 +1715,10 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
   }
   if (std::strcmp(tokens[0], "servojog") == 0) {
     handleServoJog(tokens, tokenCount, fromBle);
+    return;
+  }
+  if (std::strcmp(tokens[0], "drivejog") == 0) {
+    handleDriveJog(tokens, tokenCount, fromBle);
     return;
   }
   if (std::strcmp(tokens[0], "motor") == 0) {
@@ -1913,6 +2022,10 @@ void serviceSafety() {
     return;
   }
   const uint32_t nowMs = millis();
+  if (driveJogActive && !anyMotorActive()) driveJogActive = false;  // Motors already stopped another way.
+  if (driveJogActive && static_cast<uint32_t>(nowMs - driveJogLastMs) >= 300U) {
+    stopAll("drivejog deadman", evlog::Deadman);
+  }
   const bool leftOk = leftMotor.update(nowMs);
   const bool rightOk = rightMotor.update(nowMs);
   const bool armOk = armMotor.update(nowMs);
