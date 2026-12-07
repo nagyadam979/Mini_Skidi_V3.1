@@ -132,6 +132,8 @@ uint32_t logChecksum(const uint8_t* data, size_t length) {
 inline int16_t sat16(uint32_t value) { return static_cast<int16_t>(value > 32767U ? 32767U : value); }
 inline uint8_t sat8(uint32_t value) { return static_cast<uint8_t>(value > 255U ? 255U : value); }
 
+struct __attribute__((packed)) ResetHistory { uint32_t count; uint8_t reason[8]; };  // reason[0] = newest.
+
 struct EventLog {
   static constexpr uint32_t Ring = smoke::SERVO_LOG_RING_EVENTS, Persist = smoke::SERVO_LOG_PERSIST_EVENTS;
   static constexpr size_t BlobMax = sizeof(LogHeader) + Persist * sizeof(LogEvent);
@@ -140,6 +142,7 @@ struct EventLog {
   uint8_t prev[BlobMax] = {};  // Previous boot's stored blob (header + records), valid when prevCount > 0.
   uint32_t total = 0, boot = 0, prevCount = 0, prevBoot = 0, prevTotal = 0;
   uint32_t lastEventMs = 0, lastSaveMs = 0, saves = 0, saveFails = 0;
+  ResetHistory resets{};  // Boot count and last 8 reset reasons, persisted at every boot (NVS "rst").
   bool dirty = false, haveSaved = false, protectPrev = false;  // protectPrev: no autosave until this boot did real work.
   // Jog gap, loop gap, BLE link and inbox counter baselines.
   uint32_t lastJogMs = 0, lastLoopMs = 0, lastPollMs = 0, cmdDrops = 0;
@@ -179,7 +182,14 @@ struct EventLog {
   void begin() {
     Preferences store;
     boot = 1;
+    const uint8_t reason = static_cast<uint8_t>(esp_reset_reason());
     if (store.begin("skidilog", false)) {
+      // Reset history, written on every boot so reboots without a saved session stay visible.
+      if (store.getBytes("rst", &resets, sizeof(resets)) != sizeof(resets)) resets = ResetHistory{};
+      std::memmove(resets.reason + 1, resets.reason, sizeof(resets.reason) - 1);
+      resets.reason[0] = reason;
+      ++resets.count;
+      store.putBytes("rst", &resets, sizeof(resets));
       const size_t length = store.getBytesLength("log");
       LogHeader header{};
       if (length >= sizeof(header) && length <= BlobMax && store.getBytes("log", prev, length) == length) {
@@ -193,7 +203,6 @@ struct EventLog {
       }
       store.end();
     }
-    const uint8_t reason = static_cast<uint8_t>(esp_reset_reason());
     add(evlog::Pwr, reason, reason, 0);
     add(evlog::Boot, reason, sat16(boot), sat16(prevCount));
   }
@@ -1194,6 +1203,13 @@ void startLogDump(const bool previous, const bool fromBle) {
                  static_cast<unsigned long>(previous ? log.prevTotal : log.total),
                  static_cast<unsigned long>(previous ? log.prevTotal - log.prevCount : log.lost()),
                  static_cast<unsigned long>(previous ? log.prevBoot : log.boot), static_cast<unsigned long>(log.saves), static_cast<unsigned long>(log.saveFails));
+  constexpr size_t names = sizeof(kResetNames) / sizeof(kResetNames[0]);
+  Console.printf("LOG resets total=%lu newest first:", static_cast<unsigned long>(log.resets.count));
+  for (uint32_t i = 0; i < sizeof(log.resets.reason) && i < log.resets.count; ++i) {
+    const uint8_t r = log.resets.reason[i];
+    Console.printf(" %s", r < names ? kResetNames[r] : "?");
+  }
+  Console.println();
 }
 
 void serviceLogDump(const uint32_t nowMs) {

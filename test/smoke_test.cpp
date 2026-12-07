@@ -57,7 +57,7 @@ void reset() {
   Preferences::store.clear();
   Preferences::blobs.clear();
   Preferences::failBegin = Preferences::failPut = Preferences::failBlobPut = false;
-  Preferences::puts = Preferences::removes = Preferences::blobPuts = Preferences::blobRemoves = Preferences::blobBegins = 0;
+  Preferences::puts = Preferences::removes = Preferences::blobPuts = Preferences::blobRemoves = Preferences::blobBegins = Preferences::resetPuts = 0;
   eventLog = EventLog();
   stopCause = evlog::Other; guardReason = evlog::Fault;
   Console = MirroredConsole();
@@ -1224,7 +1224,7 @@ void eventLogRingTests() {
   assert(has(out, "LOG     50 ms  LOOPGAP 50 ms\n") && !has(out, "LOOPGAP 49 ms") && has(out, "LOOPGAP 305 ms\n"));
   assert(!has(out, "truncated") && out.size() > 6 && out.compare(out.size() - 8, 8, "LOG end\n") == 0);
   const auto lines = outputLines(out);
-  assert(static_cast<int>(lines.size()) == ring + 2);
+  assert(static_cast<int>(lines.size()) == ring + 3 && has(out, "LOG resets total=0 newest first:\n"));
   for (const auto& line : lines) assert(line.compare(0, 4, "LOG ") == 0 && line.size() < 80);
   // Chunking: a slow USB writer (16 bytes per flush) still gets the identical complete dump, nothing truncated.
   serialSpace = 16;
@@ -1458,7 +1458,7 @@ void eventLogPersistTests() {
   command("log save"); assert(has(drainOutput(), "LOG save: ok\n") && Preferences::blobPuts == 2 && blobHeader(Preferences::blobs["log"]).count == 2);
   command("servojog 10 0");  // Logs events; the servo is engaged now.
   command("log save"); assert(has(drainOutput(), "LOG save: refused (output active)\n") && Preferences::blobPuts == 2);
-  command("log clear"); assert(has(drainOutput(), "LOG clear: refused (output active)\n") && Preferences::blobRemoves == 0 && !Preferences::blobs.empty());
+  command("log clear"); assert(has(drainOutput(), "LOG clear: refused (output active)\n") && Preferences::blobRemoves == 0 && (Preferences::blobs.count("log") != 0));
   command("stop all"); drainOutput();
   Preferences::failBlobPut = true;
   command("log save"); assert(has(drainOutput(), "LOG save: FAILED\n") && eventLog.dirty && eventLog.saveFails == 1);
@@ -1480,7 +1480,7 @@ void eventLogPersistTests() {
   std::string prev = logDump("log prev");
   assert(has(prev, "LOG prev ring=192 events=7 lost=0 boot=1 saves=0 fails=0\n") && has(prev, "BOOT boot=1 prev=0\n") && has(prev, "PWR poweron\n"));
   for (int i = 0; i < 5; ++i) assert(has(prev, ("LOG " + std::string(i == 0 ? "   100" : (i == 1 ? "   107" : (i == 2 ? "   114" : (i == 3 ? "   121" : "   128")))) + " ms  LOOPGAP " + std::to_string(100 + i) + " ms\n").c_str()));
-  assert(prev.compare(prev.size() - 8, 8, "LOG end\n") == 0 && outputLines(prev).size() == 9);
+  assert(prev.compare(prev.size() - 8, 8, "LOG end\n") == 0 && outputLines(prev).size() == 10);
   std::string now = logDump("log");
   assert(has(now, "BOOT boot=2 prev=7\n") && !has(now, "LOOPGAP") && has(now, "events=2 "));
   assert(eventLog.save(clockMs));  // The new boot's blob replaces the stored one ...
@@ -1491,14 +1491,20 @@ void eventLogPersistTests() {
 
   // `log clear` empties the ring, the previous copy and the stored blob.
   command("log clear"); assert(has(drainOutput(), "LOG clear: ok\n"));
-  assert(eventLog.total == 0 && eventLog.prevCount == 0 && Preferences::blobs.empty() && Preferences::blobRemoves == 1 && !eventLog.dirty);
+  assert(eventLog.total == 0 && eventLog.prevCount == 0 && (Preferences::blobs.count("log") == 0) && Preferences::blobRemoves == 1 && !eventLog.dirty);
   std::string empty = logDump("log prev");
-  assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 2 && has(empty, "LOG end\n"));
-  empty = logDump("log"); assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 2);
-  eventLog.service(clockMs + 60000, true); assert(Preferences::blobPuts == 0 || Preferences::blobs.empty());  // Clean after clear: no write.
-  command("log clear"); assert(has(drainOutput(), "LOG clear: ok\n") && Preferences::blobs.empty());  // Nothing stored: still ok.
+  assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 3 && has(empty, "LOG end\n"));
+  empty = logDump("log"); assert(has(empty, "events=0 ") && occurrences(empty, "LOG ") == 3);
+  eventLog.service(clockMs + 60000, true); assert(Preferences::blobPuts == 0 || (Preferences::blobs.count("log") == 0));  // Clean after clear: no write.
+  command("log clear"); assert(has(drainOutput(), "LOG clear: ok\n") && (Preferences::blobs.count("log") == 0));  // Nothing stored: still ok.
   rebootLog(); assert(eventLog.prevCount == 0 && eventLog.boot == 1);
-  logEvent(evlog::LoopGap, 0, 9); eventLog.service(clockMs + 100000, true); assert(!Preferences::blobs.empty());
+  // Reset history: every boot is recorded at once, even without a saved session, newest reason first.
+  reset(); Preferences::resetPuts = 0;
+  rebootLog(); rebootLog(); rebootLog();
+  assert(Preferences::resetPuts == 3 && eventLog.resets.count == 3 && Preferences::blobPuts == 0);
+  assert(eventLog.resets.reason[0] == static_cast<uint8_t>(esp_reset_reason()) && eventLog.resets.reason[3] == 0);
+  assert(has(logDump("log"), "LOG resets total=3 newest first: "));
+  logEvent(evlog::LoopGap, 0, 9); eventLog.service(clockMs + 100000, true); assert((Preferences::blobs.count("log") != 0));
 
   // A corrupt blob is ignored (no crash, no previous events, boot counter restarts) while a valid one is accepted.
   reset(); eventLog.begin(); logEvent(evlog::LoopGap, 0, 1); logEvent(evlog::LoopGap, 0, 2);
@@ -1622,7 +1628,7 @@ void eventLogSessionTests() {
   assert(Preferences::blobs["log"] == flash && eventLog.prevCount == savedTotal && eventLog.boot == 2 && eventLog.protectPrev);
   std::string prevDump = logDump("log prev");
   assert(has(prevDump, "PWR poweron\n") && has(prevDump, "JOGCMD b=30 f=0") && has(prevDump, "JOGSUM ") && has(prevDump, "RELEASE bucket idle"));
-  assert(occurrences(prevDump, "LOG ") == savedTotal + 2);
+  assert(occurrences(prevDump, "LOG ") == savedTotal + 3);
   // The booted-up session must not overwrite the stored one before it did real work (USB reconnect, serial-monitor resets).
   for (clockMs = 100000; clockMs < 130000; clockMs += 1000) loop();
   assert(Preferences::blobs["log"] == flash && Preferences::blobPuts == 1);
@@ -1635,7 +1641,7 @@ void eventLogSessionTests() {
   assert(Preferences::blobPuts == 2 && Preferences::blobs["log"] != flash && blobHeader(Preferences::blobs["log"]).boot == 2);
   // Explicit `log clear` lifts the protection.
   Preferences::blobs["log"] = flash; rebootLog(); assert(eventLog.protectPrev);
-  command("log clear"); assert(!eventLog.protectPrev && Preferences::blobs.empty());
+  command("log clear"); assert(!eventLog.protectPrev && (Preferences::blobs.count("log") == 0));
 }
 
 void eventLogTests() {

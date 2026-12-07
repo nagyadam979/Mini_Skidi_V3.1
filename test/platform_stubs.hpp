@@ -204,7 +204,7 @@ struct Preferences {
   static inline std::map<std::string, uint8_t> store;
   static inline std::map<std::string, std::vector<uint8_t>> blobs;
   static inline bool failBegin = false, failPut = false, failBlobPut = false;
-  static inline unsigned puts = 0, removes = 0, blobPuts = 0, blobRemoves = 0, blobBegins = 0;
+  static inline unsigned puts = 0, removes = 0, blobPuts = 0, blobRemoves = 0, blobBegins = 0, resetPuts = 0;
   bool logNamespace = false;
   bool begin(const char* name, bool = false) {
     logNamespace = std::strcmp(name, "skidilog") == 0;
@@ -224,7 +224,7 @@ struct Preferences {
   size_t putBytes(const char* key, const void* data, size_t length) {
     assert(logNamespace);
     if (failBlobPut) return 0;
-    ++blobPuts;
+    if (std::strcmp(key, "rst") == 0) ++resetPuts; else ++blobPuts;  // blobPuts counts log saves only.
     blobs[key].assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + length);
     return length;
   }
