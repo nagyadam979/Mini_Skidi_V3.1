@@ -8,18 +8,27 @@
   --border: #444e43;
   --muted: #bec7ba;
   --amber: #f2bf57;
+  --edge-left: max(1rem, env(safe-area-inset-left));
+  --edge-right: max(1rem, env(safe-area-inset-right));
+  --stop-height: 3.65rem;
+  --stop-padding: .65rem;
 }
 
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 280px; }
-main { max-width: 38rem; margin: auto; padding: 1.5rem 1rem calc(6.5rem + env(safe-area-inset-bottom)); }
+main {
+  max-width: 38rem;
+  margin: auto;
+  padding: max(1.5rem, env(safe-area-inset-top)) var(--edge-right)
+    calc(var(--stop-height) + 2 * var(--stop-padding) + 1rem + env(safe-area-inset-bottom)) var(--edge-left);
+}
 header { display: flex; align-items: center; gap: .85rem; margin-bottom: 1.25rem; }
 header img { border-radius: .75rem; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: clamp(1.45rem, 6vw, 2rem); letter-spacing: -.035em; }
 h2 { font-size: 1.16rem; }
 h3, label { font-size: 1rem; font-weight: 650; }
-header p, .hint, #feedback, details p {
+header p, details p {
   color: var(--muted);
   font-size: .925rem;
   line-height: 1.5;
@@ -33,7 +42,6 @@ header p, .hint, #feedback, details p {
 }
 #connection { font-weight: 700; }
 #connection[data-connected="true"] { color: #a9e3a9; }
-#feedback, .hint { margin-top: .35rem; }
 .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem; }
 .connection > .row { margin-top: .9rem; }
 button, input {
@@ -70,6 +78,8 @@ fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 details { padding-top: .7rem; }
 summary { cursor: pointer; font-size: .9rem; font-weight: 650; min-height: 1.75rem; }
+.secondary > summary { touch-action: manipulation; }
+.secondary .section-head { margin-top: .55rem; }
 details p { margin: .55rem 0 0; }
 pre {
   max-height: 13rem;
@@ -89,13 +99,13 @@ footer {
   z-index: 1;
   border-top: 1px solid var(--border);
   background: #161816;
-  padding: .65rem 1rem calc(.65rem + env(safe-area-inset-bottom));
+  padding: var(--stop-padding) var(--edge-right) calc(var(--stop-padding) + env(safe-area-inset-bottom)) var(--edge-left);
 }
 #stop {
   display: block;
   width: 100%;
   max-width: 36rem;
-  min-height: 3.65rem;
+  min-height: var(--stop-height);
   margin: auto;
   color: white;
   background: #ac332d;
@@ -106,14 +116,17 @@ footer {
 #stop span { display: block; font-size: .875rem; letter-spacing: normal; font-weight: 550; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
-.sticks, .drive-sticks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; margin: .9rem 0 .6rem; }
-.stick { display: grid; justify-items: center; gap: .45rem; }
+.control-layout { --stick-length: min(13.75rem, 46vw); --knob-size: 3.25rem; }
+.sticks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; }
+.motor-controls .sticks { grid-template-columns: minmax(0, 1fr) 4.5rem; }
+.stick { display: grid; align-content: start; justify-items: center; gap: .35rem; }
 .stick-name { font-weight: 650; }
-.stick-value { font-weight: 650; font-size: .95rem; font-variant-numeric: tabular-nums; }
+.stick-value { color: var(--muted); font-weight: 650; font-size: .85rem; font-variant-numeric: tabular-nums; text-align: center; }
+#drive-value { min-height: 2lh; }
 .track {
   position: relative;
-  width: 4.5rem;
-  height: 220px;
+  width: var(--lever-width, 4.5rem);
+  height: var(--stick-length);
   border: 2px solid var(--border);
   border-radius: 2.25rem;
   background: linear-gradient(var(--border), var(--border)) center / 100% 2px no-repeat, #161816;
@@ -124,15 +137,23 @@ footer {
   cursor: grab;
 }
 .track[aria-disabled="true"] { opacity: .53; cursor: default; }
-.track-2d { width: min(220px, 62vw); height: min(220px, 62vw); border-radius: 50%; background: radial-gradient(circle, transparent 0 25%, var(--border) 26% 27%, transparent 28%), linear-gradient(var(--border), var(--border)) center / 100% 2px no-repeat, linear-gradient(90deg, var(--border), var(--border)) center / 2px 100% no-repeat, #161816; }
+.track-2d {
+  width: min(100%, var(--stick-length));
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle, transparent 0 25%, var(--border) 26% 27%, transparent 28%),
+    linear-gradient(var(--border), var(--border)) center / 100% 2px no-repeat,
+    linear-gradient(90deg, var(--border), var(--border)) center / 2px 100% no-repeat, #161816;
+}
 .knob {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 56px;
-  height: 56px;
-  margin: -28px 0 0 -28px;
-  border: 2px solid var(--amber);
+  width: var(--knob-size);
+  height: var(--knob-size);
+  margin: calc(var(--knob-size) / -2) 0 0 calc(var(--knob-size) / -2);
+  border: 1px solid #ffd782;
   border-radius: 50%;
   background: var(--amber);
   opacity: .92;
@@ -141,41 +162,73 @@ footer {
 }
 .track[data-held="true"] .knob { box-shadow: 0 0 0 .4rem rgba(242, 191, 87, .28); }
 .readout { text-align: center; font-weight: 650; font-size: .95rem; font-variant-numeric: tabular-nums; }
-.readout + .readout { margin-top: .15rem; }
 
-@media (orientation: landscape) and (min-width: 600px) {
-  body { min-height: 100dvh; overflow-x: hidden; }
-  main {
-    width: 100%; max-width: 78rem; min-height: 100dvh; height: 100dvh;
-    padding: .55rem 1rem calc(4.4rem + env(safe-area-inset-bottom));
-    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(12rem, 1fr);
-    grid-template-rows: auto minmax(0, 1fr) auto; gap: .45rem .8rem; overflow: hidden;
+@media (orientation: landscape) and (min-width: 470px) {
+  :root {
+    --edge-left: max(.6rem, env(safe-area-inset-left));
+    --edge-right: max(.6rem, env(safe-area-inset-right));
+    --stop-height: 2.85rem;
+    --stop-padding: .3rem;
+    --layout-gap: .45rem;
   }
-  header { grid-column: 1; grid-row: 1; margin: 0; gap: .45rem; }
-  header img { width: clamp(30px, 8vh, 48px); height: clamp(30px, 8vh, 48px); }
-  h1 { font-size: clamp(1.05rem, 4vh, 1.5rem); }
-  header p { font-size: .75rem; line-height: 1.2; }
-  .panel { padding: .55rem; margin: 0; border-radius: .65rem; min-width: 0; }
-  .connection { grid-column: 3; grid-row: 1; align-self: start; }
-  #feedback, .connection > details { display: none; }
-  .connection > .row { margin-top: .45rem; gap: .35rem; }
-  .connection button { min-height: 2.35rem; padding: .3rem; font-size: .85rem; }
-  #connection { font-size: .88rem; }
-  .control-layout { grid-column: 1 / span 2; grid-row: 2; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: .65rem; min-height: 0; }
-  .motor-controls { grid-column: 1; grid-row: 1; }
-  .servo-controls { grid-column: 2; grid-row: 1; }
-  h2 { font-size: clamp(.9rem, 2.6vh, 1.1rem); }
-  .hint, .help { display: none; }
-  .sticks, .drive-sticks { margin: .35rem 0 0; gap: .2rem; }
-  .servo-controls .sticks { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .stick { gap: .15rem; }
-  .stick-name, .stick-value, .readout { font-size: clamp(.7rem, 2.2vh, .85rem); }
-  .track { width: clamp(2.7rem, 9vh, 3.6rem); height: min(42vh, 220px); }
-  .track-2d { width: min(40vh, 30vw, 220px); height: min(40vh, 220px); }
-  .knob { width: clamp(34px, 9vh, 48px); height: clamp(34px, 9vh, 48px); margin: clamp(-24px, -4.5vh, -17px) 0 0 clamp(-24px, -4.5vh, -17px); }
-  .secondary { grid-row: 3; align-self: start; }
-  .secondary > summary { min-height: 1.3rem; font-size: .78rem; }
-  footer { padding: .4rem 1rem calc(.4rem + env(safe-area-inset-bottom)); }
-  #stop { max-width: 20rem; min-height: 2.8rem; font-size: 1rem; }
+  main {
+    max-width: none;
+    min-height: 100dvh;
+    padding-block-start: max(var(--layout-gap), env(safe-area-inset-top));
+    padding-block-end: calc(var(--stop-height) + 2 * var(--stop-padding) + var(--layout-gap) + env(safe-area-inset-bottom));
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    gap: var(--layout-gap);
+  }
+  .topbar, .connection { display: flex; align-items: center; justify-content: space-between; gap: .55rem; }
+  header { gap: .45rem; margin: 0; }
+  header img { width: 2rem; height: 2rem; border-radius: .55rem; }
+  h1 { font-size: clamp(.95rem, 3.8dvh, 1.4rem); line-height: 1.1; }
+  header p { font-size: .73rem; }
+  .panel { padding: .5rem; margin: 0; border-radius: .7rem; }
+  .connection { padding: 0; background: none; border: 0; }
+  .connection > .row { margin: 0; gap: .3rem; }
+  .connection button { min-height: 2.75rem; padding-inline: .5rem; font-size: .8rem; }
+  #connection { font-size: .8rem; }
+  .control-layout {
+    /* Leave room for connection, diagnostics summaries and the fixed STOP row. */
+    --stick-length: clamp(5.5rem, calc(100dvh - 15rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)), min(15rem, 38vw));
+    --lever-width: clamp(3.15rem, min(15dvh, 12vw), 4.5rem);
+    --knob-size: clamp(2.25rem, 10dvh, 3.35rem);
+    display: flex;
+    justify-content: space-between;
+    align-self: center;
+    gap: .6rem;
+  }
+  .sticks { grid-template-columns: repeat(2, var(--lever-width)); gap: clamp(.65rem, 2vw, 1.3rem); }
+  .motor-controls { min-width: 0; }
+  .motor-controls .sticks { grid-template-columns: minmax(0, var(--stick-length)) var(--lever-width); }
+  .servo-controls { flex-shrink: 0; }
+  .stick { gap: .2rem; }
+  .stick-name { font-size: .95rem; }
+  .stick-value { font-size: .78rem; }
+  .utilities {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+    gap: .45rem;
+    width: 100%;
+    max-width: 48rem;
+    margin-inline: auto;
+  }
+  .secondary { padding: .45rem .55rem; }
+  .secondary > summary { min-height: 1.25rem; font-size: .8rem; }
+  #stop { max-width: 20rem; font-size: 1rem; }
   #stop span { display: inline; margin-left: .4rem; font-size: .75rem; }
+}
+
+@media (orientation: landscape) and (max-width: 640px) {
+  #connection { max-width: 8.5rem; text-wrap: balance; font-size: .75rem; }
+  header p { display: none; }
+}
+
+@media (orientation: landscape) and (min-width: 470px) and (max-height: 330px) {
+  :root { --layout-gap: .25rem; }
+  .control-layout .panel { padding-block: .25rem; }
+  .secondary { padding-block: .3rem; }
 }

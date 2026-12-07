@@ -648,14 +648,19 @@ test("the PWA has no calibration controls or obsolete timed motor buttons", () =
   assert.ok(html.includes("teljes kitérítésnél legfeljebb 30 °/s"));
 });
 
-test("landscape control screen keeps all four sticks visible and secondary tools collapsed", async () => {
-  assert.match(html, /class="control-layout"/);
-  assert.match(html, /id="drive-track"/);
-  for (const id of ["arm-track", "bucket-track", "fork-track"]) assert.ok(html.includes(`id="${id}"`));
+test("the landscape PWA orders the drive and arm before the two servo sticks", async () => {
+  const sections = [...html.matchAll(/<section class="panel (motor-controls|servo-controls)"[^>]*>([^]*?)<\/section>/g)];
+  assert.deepEqual(sections.map(([, group, content]) => [
+    group, [...content.matchAll(/id="([a-z]+)-track"/g)].map(([, stick]) => stick),
+  ]), [
+    ["motor-controls", ["drive", "arm"]],
+    ["servo-controls", ["bucket", "fork"]],
+  ]);
   assert.match(html, /<details class="panel secondary"/);
+  const manifest = JSON.parse(await readFile(new URL("./dist/manifest.webmanifest", import.meta.url), "utf8"));
+  assert.equal(manifest.orientation, "landscape");
   const css = await readFile(new URL("./dist/style.css", import.meta.url), "utf8");
   assert.match(css, /@media \(orientation: landscape\)/);
-  assert.match(css, /height: 100dvh/);
   assert.match(css, /touch-action: none/);
 });
 

@@ -2,7 +2,7 @@
 <html lang="hu">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#161816">
   <meta name="description" content="Mini Skidi V3.1 Bluetooth próbamozgatás Androidon.">
   <title>Mini Skidi V3.1</title>
@@ -13,102 +13,106 @@
 </head>
 <body>
   <main>
-    <header>
-      <img src="./icon-192.png" width="56" height="56" alt="">
-      <div>
-        <h1>Mini Skidi V3.1</h1>
-        <p>Bluetooth próbamozgatás</p>
-      </div>
-    </header>
-
-    <section class="panel connection" aria-label="Kapcsolat">
-      <p id="connection" role="status">Nincs kapcsolat</p>
-      <details class="help"><summary>Biztonság és visszajelzés</summary><p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p></details>
-      <div class="row">
-        <button id="connect" class="primary" type="button" disabled>Kapcsolódás</button>
-        <button id="disconnect" type="button" disabled>Leválasztás</button>
-      </div>
-      <details>
-        <summary>Első párosítás és telepítés</summary>
-        <p>Nyisd meg Chrome-ban. A menüben válaszd a webapp telepítését, ha a kezdőképernyőről szeretnéd indítani.</p>
-        <p>A Kapcsolódás gomb után válaszd a Mini Skidi V3.1 eszközt. Ha az Android kódot kér, a hatjegyű kódot az ESP USB-konzolján a <code>ble passkey</code> parancs mutatja.</p>
-        <p id="offline" role="status">Offline elérés előkészítése…</p>
-      </details>
-    </section>
-
-    <div class="control-layout">
-    <section class="panel servo-controls" aria-labelledby="jog">
-      <h2 id="jog">Szervók (joystick)</h2>
-      <p class="hint">Húzd felfelé vagy lefelé a gombokat. Fel: a szög nő, le: csökken. Középen a szervó megáll; elengedéskor a gomb visszaugrik középre. A motorokkal egyszerre is használható.</p>
-      <div class="sticks" role="group" aria-label="Szervó joystickok">
-        <div class="stick">
-          <span id="bucket-name" class="stick-name">Kanál</span>
-          <div id="bucket-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="bucket-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
-            <div id="bucket-knob" class="knob"></div>
-          </div>
-          <span id="bucket-value" class="stick-value" aria-live="off">0 %</span>
+    <div class="topbar">
+      <header>
+        <img src="./icon-192.png" width="56" height="56" alt="">
+        <div>
+          <h1>Mini Skidi V3.1</h1>
+          <p>Bluetooth próbamozgatás</p>
         </div>
-        <div class="stick">
-          <span id="fork-name" class="stick-name">Villa</span>
-          <div id="fork-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="fork-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
-            <div id="fork-knob" class="knob"></div>
-          </div>
-          <span id="fork-value" class="stick-value" aria-live="off">0 %</span>
+      </header>
+      <section class="panel connection" aria-label="Kapcsolat">
+        <p id="connection" role="status">Nincs kapcsolat</p>
+        <div class="row">
+          <button id="connect" class="primary" type="button" disabled>Kapcsolódás</button>
+          <button id="disconnect" type="button" disabled>Leválasztás</button>
         </div>
-        <div class="stick">
-          <span id="arm-name" class="stick-name">Kar</span>
-          <div id="arm-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="arm-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="arm-knob" class="knob"></div></div>
-          <span id="arm-value" class="stick-value" aria-live="off">0 %</span>
-        </div>
-      </div>
-      <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
-      <details class="help"><summary>Szervó-sebesség és becslés</summary><p>A sebességet csak a kitérítés nagysága adja: minél messzebb húzod a gombot a középtől, annál gyorsabb a mozgás, teljes kitérítésnél legfeljebb 30 °/s. A becsült szöget a firmware tartja számon.</p></details>
-    </section>
-
-    <section class="panel motor-controls" aria-labelledby="motion">
-      <h2 id="motion">Motorok</h2>
-      <p class="hint">A hajtásnál húzd a kart előre/hátra és oldalra forduláshoz. Helyben fordulás közel teljes oldalirányú kitérésnél, kis előre/hátra kitéréssel lehetséges; máskor a belső lánctalp megáll. A kar joystickja függőleges. A nagyobb kitérés magasabb sebességfokozatot ad. Elengedéskor mindhárom motor leáll.</p>
-      <div class="drive-sticks" role="group" aria-label="Motorjoystickek">
-        <div class="stick">
-          <span id="drive-name" class="stick-name">Hajtás</span>
-          <div id="drive-track" class="track track-2d" role="slider" aria-orientation="2d" aria-labelledby="drive-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="drive-knob" class="knob"></div></div>
-          <span id="drive-value" class="stick-value" aria-live="off">Bal 0 % · Jobb 0 %</span>
-        </div>
-      </div>
-    </section>
+      </section>
     </div>
 
-    <details class="panel secondary" aria-labelledby="servos">
-      <summary><span id="servos">Szervók (célszög)</span></summary>
-      <p class="hint">A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
-      <form data-servo="bucket">
-        <fieldset class="actuator servo" disabled>
-          <legend class="sr-only">Kanálpróba</legend>
-          <label for="bucket-angle">Kanál szöge (°)</label>
-          <input id="bucket-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
-          <button type="submit">Mozgatás</button>
-        </fieldset>
-      </form>
-      <form data-servo="fork">
-        <fieldset class="actuator servo" disabled>
-          <legend class="sr-only">Villapróba</legend>
-          <label for="fork-angle">Villa szöge (°)</label>
-          <input id="fork-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
-          <button type="submit">Mozgatás</button>
-        </fieldset>
-      </form>
-    </details>
+    <div class="control-layout">
+      <section class="panel motor-controls" aria-labelledby="motion">
+        <h2 id="motion" class="sr-only">Motorok</h2>
+        <div class="sticks">
+          <div class="stick">
+            <span id="drive-name" class="stick-name">Hajtás</span>
+            <div id="drive-track" class="track track-2d" role="slider" aria-labelledby="drive-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="drive-knob" class="knob"></div></div>
+            <span id="drive-value" class="stick-value" aria-live="off">Bal 0 % · Jobb 0 %</span>
+          </div>
+          <div class="stick">
+            <span id="arm-name" class="stick-name">Kar</span>
+            <div id="arm-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="arm-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true"><div id="arm-knob" class="knob"></div></div>
+            <span id="arm-value" class="stick-value" aria-live="off">0 %</span>
+          </div>
+        </div>
+      </section>
+      <section class="panel servo-controls" aria-labelledby="jog">
+        <h2 id="jog" class="sr-only">Szervók</h2>
+        <div class="sticks">
+          <div class="stick">
+            <span id="bucket-name" class="stick-name">Kanál</span>
+            <div id="bucket-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="bucket-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
+              <div id="bucket-knob" class="knob"></div>
+            </div>
+            <span id="bucket-value" class="stick-value" aria-live="off">0 %</span>
+          </div>
+          <div class="stick">
+            <span id="fork-name" class="stick-name">Villa</span>
+            <div id="fork-track" class="track" role="slider" aria-orientation="vertical" aria-labelledby="fork-name" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true">
+              <div id="fork-knob" class="knob"></div>
+            </div>
+            <span id="fork-value" class="stick-value" aria-live="off">0 %</span>
+          </div>
+        </div>
+      </section>
+    </div>
 
-    <details class="panel secondary" aria-labelledby="diagnosis">
-      <summary><span id="diagnosis">Diagnosztika és firmware válaszok</span></summary>
-      <div class="section-head">
-        <button id="status" type="button" disabled>Állapot lekérése</button>
-      </div>
-      <details>
-        <summary>Firmware válaszai</summary>
-        <pre id="log" tabindex="0">Még nincs válasz.</pre>
+    <div class="utilities">
+      <details class="panel secondary" aria-labelledby="servos">
+        <summary><span id="servos">Szervók (célszög)</span></summary>
+        <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
+        <p>A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
+        <form data-servo="bucket">
+          <fieldset class="actuator servo" disabled>
+            <legend class="sr-only">Kanálpróba</legend>
+            <label for="bucket-angle">Kanál szöge (°)</label>
+            <input id="bucket-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+            <button type="submit">Mozgatás</button>
+          </fieldset>
+        </form>
+        <form data-servo="fork">
+          <fieldset class="actuator servo" disabled>
+            <legend class="sr-only">Villapróba</legend>
+            <label for="fork-angle">Villa szöge (°)</label>
+            <input id="fork-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+            <button type="submit">Mozgatás</button>
+          </fieldset>
+        </form>
       </details>
-    </details>
+
+      <details class="panel secondary" aria-labelledby="diagnosis">
+        <summary><span id="diagnosis">Diagnosztika</span></summary>
+        <div class="section-head">
+          <button id="status" type="button" disabled>Állapot lekérése</button>
+        </div>
+        <details>
+          <summary>Firmware válaszai</summary>
+          <pre id="log" tabindex="0">Még nincs válasz.</pre>
+        </details>
+      </details>
+
+      <details class="panel secondary">
+        <summary>Súgó és visszajelzés</summary>
+        <p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p>
+        <p>A hajtás joystickját húzd előre, hátra vagy oldalra. Közel teljes oldalirányú kitérésnél, kis előre-hátra kitéréssel helyben is fordulhatsz. A kar, a kanál és a villa joystickja függőleges. Nagyobb kitérés gyorsabb mozgást ad, a szervóknál teljes kitérítésnél legfeljebb 30 °/s. Elengedéskor az adott joystick középre ugrik.</p>
+        <details>
+          <summary>Első párosítás és telepítés</summary>
+          <p>Nyisd meg Chrome-ban. A menüben válaszd a webapp telepítését, ha a kezdőképernyőről szeretnéd indítani.</p>
+          <p>A Kapcsolódás gomb után válaszd a Mini Skidi V3.1 eszközt. Ha az Android kódot kér, a hatjegyű kódot az ESP USB-konzolján a <code>ble passkey</code> parancs mutatja.</p>
+          <p id="offline" role="status">Offline elérés előkészítése…</p>
+        </details>
+      </details>
+    </div>
   </main>
   <footer>
     <button id="stop" type="button" disabled>STOP<span>Összes kimenet leállítása</span></button>
