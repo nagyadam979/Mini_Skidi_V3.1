@@ -584,7 +584,16 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
   };
   const navigator = { bluetooth: { requestDevice: async () => device } };
   const windowListeners = {};
-  const window = { isSecureContext: true, addEventListener(name, callback) { (windowListeners[name] ??= []).push(callback); } };
+  const portrait = new EventTarget();
+  portrait.matches = false;
+  const window = {
+    isSecureContext: true,
+    addEventListener(name, callback) { (windowListeners[name] ??= []).push(callback); },
+    matchMedia(query) {
+      assert.equal(query, "(orientation: portrait)");
+      return portrait;
+    },
+  };
   const source = (await readFile(new URL("./dist/app.mjs", import.meta.url), "utf8")).replace(/^import .* from "\.\/ble\.mjs";$/m, `const { ${Object.keys(ble).join(", ")} } = __ble;`);
   assert.ok(source.includes("__ble"), "the import line of app.mjs was not recognised");
   vm.runInNewContext(source, { __ble: ble, document, window, navigator, performance, ...clock });
@@ -594,7 +603,11 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
     writes, state, clock, document,
     fireWindow(name) { for (const callback of windowListeners[name] ?? []) callback({}); },
     fireDocument(name) { for (const callback of documentListeners[name] ?? []) callback({}); },
- settle,
+    orient(matches) {
+      portrait.matches = matches;
+      portrait.dispatchEvent(new Event("change"));
+    },
+    settle,
     el: byId,
     text: (id) => byId(id).textContent,
     async connect() { await byId("connect").fire("click"); await settle(); },
@@ -648,7 +661,7 @@ test("the PWA has no calibration controls or obsolete timed motor buttons", () =
   assert.ok(html.includes("teljes kitérítésnél legfeljebb 30 °/s"));
 });
 
-test("the landscape PWA orders the drive and arm before the two servo sticks", async () => {
+test("the landscape PWA places STOP between the motor and servo groups", async () => {
   const sections = [...html.matchAll(/<section class="panel (motor-controls|servo-controls)"[^>]*>([^]*?)<\/section>/g)];
   assert.deepEqual(sections.map(([, group, content]) => [
     group, [...content.matchAll(/id="([a-z]+)-track"/g)].map(([, stick]) => stick),
@@ -656,12 +669,43 @@ test("the landscape PWA orders the drive and arm before the two servo sticks", a
     ["motor-controls", ["drive", "arm"]],
     ["servo-controls", ["bucket", "fork"]],
   ]);
+  assert.match(html, /motor-controls[^]*?<div class="center-controls">\s*<button id="stop"[^]*?servo-controls/);
   assert.match(html, /<details class="panel secondary"/);
   const manifest = JSON.parse(await readFile(new URL("./dist/manifest.webmanifest", import.meta.url), "utf8"));
   assert.equal(manifest.orientation, "landscape");
   const css = await readFile(new URL("./dist/style.css", import.meta.url), "utf8");
-  assert.match(css, /@media \(orientation: landscape\)/);
+  assert.match(css, /@media \(orientation: portrait\)[^]*?rotate\(90deg\)/);
   assert.match(css, /touch-action: none/);
+});
+
+test("the rotated fallback preserves both drive axes and cancels held sticks on a change of orientation", async () => {
+  const app = await loadApp();
+  await app.connect();
+  app.orient(true);
+  const touch = (pointerId, clientX, clientY) => ({ pointerId, pointerType: "touch", clientX, clientY });
+  const drive = app.el("drive-track");
+  await drive.fire("pointerdown", touch(1, 100, 108));
+  assert.equal(app.text("drive-value"), "Bal +100 % · Jobb -100 %");
+  await drive.fire("pointermove", touch(1, 175, 100));
+  assert.equal(app.text("drive-value"), "Bal -100 % · Jobb -100 %");
+  await app.el("arm-track").fire("pointerdown", touch(2, 175, 100));
+  await app.el("bucket-track").fire("pointerdown", touch(3, 145, 100));
+  assert.equal(app.text("arm-value"), "+100 %");
+  assert.equal(app.text("bucket-value"), "+60 %");
+  app.fireWindow("resize");
+  assert.equal(app.text("bucket-value"), "+60 %");
+  app.orient(false);
+  await app.settle();
+  assert.equal(app.text("drive-value"), "Bal 0 % · Jobb 0 %");
+  assert.equal(app.text("arm-value"), "0 %");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.driveWrites().at(-1), "drivejog 0 0 0");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+  await drive.fire("pointermove", touch(1, 100, 25));
+  assert.equal(app.text("drive-value"), "Bal 0 % · Jobb 0 %");
+  await app.holdDrive(0, 1, 4);
+  assert.equal(app.text("drive-value"), "Bal -100 % · Jobb -100 %");
+  await app.releaseDrive(4);
 });
 
 test("page wiring: the knob position is the amplitude and the percent is linear between the floor and the cap", async () => {

@@ -137,11 +137,12 @@ várakozókat, és `stop all`-t küld. Az előre/hátra tengely szoftveresen for
 joystick előre hátrafelé vitte a robotot; a kanyar és a helyben fordulás szabálya változatlan.
 Ha a kanyar tükrözve működne, az bekötési (bal/jobb) kérdés, nem a tengely előjele.
 
-**Elrendezés.** Fekvő telefonon bal szélen a hajtásjoystick, közvetlenül mellette a kar
-függőleges joystickja, jobb szélen a kanál és a villa. Fent a kapcsolódás és az állapot,
-alul fixen a STOP. A célszög-mezők, a diagnosztika és a visszajelzés a joystickok alatt
-nyitható le. Alacsony nézetben ezekhez le lehet görgetni. A telepített PWA fekvő tájolást
-kér, böngészőfülön álló elrendezésben is használható.
+**Elrendezés.** Bal szélen a hajtásjoystick, közvetlenül mellette a kar függőleges
+joystickja, jobb szélen a kanál és a villa. Fent a kapcsolódás és az állapot, a két
+joystickcsoport között a STOP. Alatta görgethető részen nyithatók le a célszög-mezők,
+a diagnosztika és a súgó. A telepített PWA fekvő tájolást kér, álló böngészőablakban
+pedig a webapp fekvő nézetbe fordítja a kezelőfelületet. A telefont mindkét irányba
+fordítsd el az oldal frissítése nélkül. Ellenőrizd a joystickok méretezését és irányát.
 
 A PWA Kalibrálás szekciója és a régi időzített motorgombok eltávolítva; a firmware `servocal`
 konzolparancsa megmarad, de a határokat 2026-12-07-én alapértékre állítottuk (lásd lent).

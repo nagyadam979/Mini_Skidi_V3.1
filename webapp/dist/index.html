@@ -46,6 +46,55 @@
           </div>
         </div>
       </section>
+      <div class="center-controls">
+        <button id="stop" type="button" aria-label="STOP – Összes kimenet leállítása" disabled>STOP</button>
+        <div class="utilities">
+          <details class="panel secondary" aria-labelledby="servos">
+            <summary><span id="servos">Szervók (célszög)</span></summary>
+            <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
+            <p>A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
+            <form data-servo="bucket">
+              <fieldset class="actuator servo" disabled>
+                <legend class="sr-only">Kanálpróba</legend>
+                <label for="bucket-angle">Kanál szöge (°)</label>
+                <input id="bucket-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+                <button type="submit">Mozgatás</button>
+              </fieldset>
+            </form>
+            <form data-servo="fork">
+              <fieldset class="actuator servo" disabled>
+                <legend class="sr-only">Villapróba</legend>
+                <label for="fork-angle">Villa szöge (°)</label>
+                <input id="fork-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
+                <button type="submit">Mozgatás</button>
+              </fieldset>
+            </form>
+          </details>
+
+          <details class="panel secondary" aria-labelledby="diagnosis">
+            <summary><span id="diagnosis">Diagnosztika</span></summary>
+            <div class="section-head">
+              <button id="status" type="button" disabled>Állapot lekérése</button>
+            </div>
+            <details>
+              <summary>Firmware válaszai</summary>
+              <pre id="log" tabindex="0">Még nincs válasz.</pre>
+            </details>
+          </details>
+
+          <details class="panel secondary">
+            <summary>Súgó és visszajelzés</summary>
+            <p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p>
+            <p>A hajtás joystickját húzd előre, hátra vagy oldalra. Közel teljes oldalirányú kitérésnél, kis előre-hátra kitéréssel helyben is fordulhatsz. A kar, a kanál és a villa joystickja függőleges. Nagyobb kitérés gyorsabb mozgást ad, a szervóknál teljes kitérítésnél legfeljebb 30 °/s. Elengedéskor az adott joystick középre ugrik.</p>
+            <details>
+              <summary>Első párosítás és telepítés</summary>
+              <p>Nyisd meg Chrome-ban. A menüben válaszd a webapp telepítését, ha a kezdőképernyőről szeretnéd indítani.</p>
+              <p>A Kapcsolódás gomb után válaszd a Mini Skidi V3.1 eszközt. Ha az Android kódot kér, a hatjegyű kódot az ESP USB-konzolján a <code>ble passkey</code> parancs mutatja.</p>
+              <p id="offline" role="status">Offline elérés előkészítése…</p>
+            </details>
+          </details>
+        </div>
+      </div>
       <section class="panel servo-controls" aria-labelledby="jog">
         <h2 id="jog" class="sr-only">Szervók</h2>
         <div class="sticks">
@@ -66,56 +115,6 @@
         </div>
       </section>
     </div>
-
-    <div class="utilities">
-      <details class="panel secondary" aria-labelledby="servos">
-        <summary><span id="servos">Szervók (célszög)</span></summary>
-        <p id="jog-angles" class="readout">Kanál ≈ ismeretlen · Villa ≈ ismeretlen</p>
-        <p>A szög egy célérték. A firmware 500 ms után leválasztja a szervójelet.</p>
-        <form data-servo="bucket">
-          <fieldset class="actuator servo" disabled>
-            <legend class="sr-only">Kanálpróba</legend>
-            <label for="bucket-angle">Kanál szöge (°)</label>
-            <input id="bucket-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
-            <button type="submit">Mozgatás</button>
-          </fieldset>
-        </form>
-        <form data-servo="fork">
-          <fieldset class="actuator servo" disabled>
-            <legend class="sr-only">Villapróba</legend>
-            <label for="fork-angle">Villa szöge (°)</label>
-            <input id="fork-angle" name="angle" type="number" min="0" max="180" step="1" inputmode="numeric" placeholder="0–180" required>
-            <button type="submit">Mozgatás</button>
-          </fieldset>
-        </form>
-      </details>
-
-      <details class="panel secondary" aria-labelledby="diagnosis">
-        <summary><span id="diagnosis">Diagnosztika</span></summary>
-        <div class="section-head">
-          <button id="status" type="button" disabled>Állapot lekérése</button>
-        </div>
-        <details>
-          <summary>Firmware válaszai</summary>
-          <pre id="log" tabindex="0">Még nincs válasz.</pre>
-        </details>
-      </details>
-
-      <details class="panel secondary">
-        <summary>Súgó és visszajelzés</summary>
-        <p id="feedback" aria-live="polite">A próba előtt emeld fel a lánctalpakat és hagyj helyet a karnak.</p>
-        <p>A hajtás joystickját húzd előre, hátra vagy oldalra. Közel teljes oldalirányú kitérésnél, kis előre-hátra kitéréssel helyben is fordulhatsz. A kar, a kanál és a villa joystickja függőleges. Nagyobb kitérés gyorsabb mozgást ad, a szervóknál teljes kitérítésnél legfeljebb 30 °/s. Elengedéskor az adott joystick középre ugrik.</p>
-        <details>
-          <summary>Első párosítás és telepítés</summary>
-          <p>Nyisd meg Chrome-ban. A menüben válaszd a webapp telepítését, ha a kezdőképernyőről szeretnéd indítani.</p>
-          <p>A Kapcsolódás gomb után válaszd a Mini Skidi V3.1 eszközt. Ha az Android kódot kér, a hatjegyű kódot az ESP USB-konzolján a <code>ble passkey</code> parancs mutatja.</p>
-          <p id="offline" role="status">Offline elérés előkészítése…</p>
-        </details>
-      </details>
-    </div>
   </main>
-  <footer>
-    <button id="stop" type="button" disabled>STOP<span>Összes kimenet leállítása</span></button>
-  </footer>
 </body>
 </html>

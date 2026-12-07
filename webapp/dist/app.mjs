@@ -11,6 +11,7 @@ const arm = { track: byId("arm-track"), knob: byId("arm-knob"), value: byId("arm
 const jogAngles = byId("jog-angles");
 const motionGroups = [...servoForms.map((form) => form.querySelector("fieldset"))];
 const supported = window.isSecureContext && Boolean(navigator.bluetooth);
+const portrait = window.matchMedia("(orientation: portrait)");
 let session, phase = "idle", pending, lines = [], servoJog, driveJog;
 let angleRequestBusy = false;
 let angles = { bucket: undefined, fork: undefined };
@@ -150,10 +151,19 @@ async function send(command, kind) {
     clearPending(); render(); setFeedback("A BLE-írás sikertelen. Ellenőrizd a kapcsolatot és a firmware válaszát.");
   }
 }
+function pointerOffset(track, event) {
+  const { left, top, width, height } = track.getBoundingClientRect();
+  const x = event.clientX - (left + width / 2);
+  const y = event.clientY - (top + height / 2);
+  // In the portrait fallback the control frame is turned clockwise by 90°.
+  return portrait.matches ? { right: y, up: x } : { right: x, up: -y };
+}
+function stickDeflection(offset, travel) {
+  return Math.max(-1, Math.min(1, offset / travel));
+}
 function moveServo(name, event) {
   const stick = servoSticks[name], travel = servoTravel(stick); if (!(travel > 0)) return;
-  const rect = stick.track.getBoundingClientRect();
-  stick.position = Math.max(-1, Math.min(1, ((rect.top + rect.height / 2) - event.clientY) / travel));
+  stick.position = stickDeflection(pointerOffset(stick.track, event).up, travel);
   updateServoJog();
 }
 for (const name of servos) {
@@ -178,10 +188,11 @@ drive.track.addEventListener("pointerdown", (event) => {
 });
 drive.track.addEventListener("pointermove", (event) => { if (event.pointerId === drive.pointer) { event.preventDefault(); moveDrive(event); } });
 function moveDrive(event) {
-  const rect = drive.track.getBoundingClientRect(), tx = driveTravel(), ty = servoTravel({ track: drive.track, knob: drive.knob });
+  const tx = driveTravel(), ty = servoTravel(drive);
   if (!(tx > 0 && ty > 0)) return;
-  drive.x = Math.max(-1, Math.min(1, (event.clientX - (rect.left + rect.width / 2)) / tx));
-  drive.y = Math.max(-1, Math.min(1, ((rect.top + rect.height / 2) - event.clientY) / ty));
+  const { right, up } = pointerOffset(drive.track, event);
+  drive.x = stickDeflection(right, tx);
+  drive.y = stickDeflection(up, ty);
   updateDriveJog();
 }
 function releaseDrive() { drive.pointer = undefined; drive.x = drive.y = 0; updateDriveJog(); }
@@ -198,13 +209,14 @@ arm.track.addEventListener("pointerdown", (event) => {
 arm.track.addEventListener("pointermove", (event) => { if (event.pointerId === arm.pointer) { event.preventDefault(); moveArm(event); } });
 function moveArm(event) {
   const travel = servoTravel(arm); if (!(travel > 0)) return;
-  const rect = arm.track.getBoundingClientRect();
-  arm.position = Math.max(-1, Math.min(1, ((rect.top + rect.height / 2) - event.clientY) / travel));
+  arm.position = stickDeflection(pointerOffset(arm.track, event).up, travel);
   updateDriveJog();
 }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releaseAll(); });
 window.addEventListener("blur", releaseAll);
 window.addEventListener("resize", renderSticks);
+window.visualViewport?.addEventListener("resize", renderSticks);
+portrait.addEventListener("change", () => { releaseAll(); render(); });
 statusButton.addEventListener("click", () => send("status", "status"));
 stopButton.addEventListener("click", () => send("stop all", "stop"));
 for (const form of servoForms) form.addEventListener("submit", (event) => {
