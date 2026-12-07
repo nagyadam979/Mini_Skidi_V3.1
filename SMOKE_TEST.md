@@ -128,8 +128,22 @@ Csak közel teljes oldalirányú kitérésnél (|x| ≥ 0,95), kis előre/hátra
 (|y| ≤ 0,45) fordul helyben; egyébként az ellenkező irányba hajtó belső lánctalp
 megáll, így haladás közben nincs ellenkező irányú lánctalp.
 Tartsd a joystickot: az app körülbelül 100 ms-onként frissít, elengedéskor egyszer
-nullát küld. A szervó- és motorjoystickek kölcsönösen tiltják egymást. A PWA
-Kalibrálás szekciója eltávolítva; a firmware `servocal` konzolparancsa megmarad.
+nullát küld. A szervó- és motorjoystickek **egyszerre is használhatók** (2026-12-07 óta a
+firmware sem tiltja; LEDC-keret: legfeljebb 3 motor- + 2 szervócsatorna a 6-ból, 2 időzítő).
+A két parancsfolyam egy közös, sorba állított BLE-írási soron megy, mert a Web Bluetooth
+egyszerre csak egy GATT-írást enged; a STOP megvárja a folyamatban lévő írást, eldobja a
+várakozókat, és `stop all`-t küld. Az előre/hátra tengely szoftveresen fordított
+(`DRIVE_FORWARD_INVERTED = true` a `webapp/dist/ble.mjs`-ben), mert a bekötés miatt a
+joystick előre hátrafelé vitte a robotot; a kanyar és a helyben fordulás szabálya változatlan.
+Ha a kanyar tükrözve működne, az bekötési (bal/jobb) kérdés, nem a tengely előjele.
+
+**Elrendezés.** Fekvő telefonon (`@media (orientation: landscape)`) a vezérlés egy képernyőn,
+görgetés nélkül fér el: bal oldalt a hajtásjoystick, jobb oldalt a kar-, kanál- és villajoystick,
+fent a kapcsolódás és az állapot, alul fixen a STOP. A célszög-mezők, a diagnosztika és a
+visszajelző szöveg lenyitható részben van. Állítva is használható.
+
+A PWA Kalibrálás szekciója és a régi időzített motorgombok eltávolítva; a firmware `servocal`
+konzolparancsa megmarad, de a határokat 2026-12-07-én alapértékre állítottuk (lásd lent).
 
 ### Lassú, joystickszerű vezérlés: `servojog`
 
@@ -156,9 +170,9 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
   Egész számokkal számol, a milli-fok alatti maradékot megtartja, a `millis()` átfordulása
   nem okoz hibát.
 * **Holtjáték-barát jelfrissítés:** a szervó a PWM-kitöltést csak akkor kapja meg, ha az
-  legalább `SERVO_JOG_MIN_STEP_COUNTS` = **3 LEDC-számláló** (~3,7 µs) távolságra van az
-  utoljára kiírt értéktől. Így lassú mozgásnál nem 1 számlálónyi (a holtjáték alatti)
-  lépések zümmögtetik a szervót. Ha a sebesség 0-ra ért, vagy a végállás határt ért,
+  legalább `SERVO_JOG_MIN_STEP_COUNTS` = **2 LEDC-számláló** (~2,4 µs, ~0,4°) távolságra van az
+  utoljára kiírt értéktől. (Egy ideig 16 volt, ~19,5 µs ≈ 3,5°: lassú mozgásnál ugrás–szünet–ugrás
+  lett belőle, ez okozta a darabos mozgást; 2026-12-07-én visszavéve.) Ha a sebesség 0-ra ért, vagy a végállás határt ért,
   a pontos végértéket írja ki, így a tartott helyzet pontos. A becsült szög mindvégig
   milli-fok pontosságú; 0% célnál a tartott szervó nem sodródik és nem ír újra.
 * **Két határidő, az utolsó elfogadott `servojog`-tól számítva** (a `0` is frissít és tartja a
@@ -166,10 +180,14 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
   * **Sebesség-holtember** `SERVO_JOG_HOLD_MS` = **500 ms**: ha ennyi ideig nem érkezik
     frissítés, a célsebesség 0 lesz, és a sebesség a fenti gyorsulással lecsengve megáll
     (soha nem „megy tovább”). A jel ilyenkor **bekapcsolva marad** és tartja a helyzetet.
-  * **Helyzettartás** `SERVO_JOG_IDLE_RELEASE_MS` = **3000 ms**: az utolsó elfogadott
-    parancs után 3 s-mal a jel **leválik** (duty 0, detach, láb LOW; nem tápmegszakítás).
+  * **Helyzettartás** `SERVO_JOG_IDLE_RELEASE_MS` = **550 ms** (2026-12-07 előtt 3000 ms): az
+    utolsó elfogadott parancs után 550 ms-mal a jel **leválik** (duty 0, detach, láb LOW; nem
+    tápmegszakítás). Elengedéskor az app `0 0`-t küld: legfeljebb 250 ms lecsengés + 300 ms
+    tartás. A hosszú tartás alatt a villa zúgott; ez volt az „elengedés után sem áll meg” tünet.
+    Ha a kapcsolat menet közben akad, a jel a holtember-lecsengés vége előtt leválik; impulzus
+    nélkül a szervó ott áll meg, ahol van.
     Kiírás csak indításkor és leváláskor van: `JOG bucket engaged`,
-    `JOG bucket released at 123.4 deg`. Egy 3 s-on belüli újabb `servojog` (akár `0 0`)
+    `JOG bucket released at 123.4 deg`. Egy 550 ms-on belüli újabb `servojog` (akár `0 0`)
     újraindítja a számlálót, és ugrás nélkül folytatja ugyanabból a pulzusból.
   * A gomb elengedésekor ezért elég `0 0`-t küldeni; az eddigi „az utolsó értékkel
     folytatódik” viselkedés megszűnt. Ha a kliens a helyzetet 3 s-nál tovább akarja
@@ -193,6 +211,12 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
   a `ble_console` módosítása nélkül, csak a `main.cpp`-ban valósul meg.
 
 ### Végállás-kalibráció: `servocal`
+
+> **2026-12-07:** a kalibrált határokat töröltük (`servocal bucket reset`, `servocal fork reset`;
+> most kanál 0–180°, villa 0–90°), és az app már nem kalibrál. A határok „elcsúsztak”, mert a
+> firmware a szöget csak becsli (nincs visszajelzés): ha a szervó terhelés alatt lassabb a
+> becsültnél, a becslés elszalad. A fizikai végállás túlhajtásának elkerülése a kezelő felelőssége.
+> A parancs a konzolon megmaradt.
 
 ```text
 servocal <bucket|fork> min
@@ -356,7 +380,7 @@ akkor is, ha a munkamenetben semmi nem mozdult, ezért a panelon észrevétlenü
 
 `JOGREJ` okok: 1 hibás darabszám, 2 hibás érték, 3 monitor mód átmenet, 4 WiFi-szakadás,
 5 LEDC-hiba, 6 OTA, 7 DRV8833 fault, 8 DC-motor aktív, 9 szervó mással foglalt, 10 a jog
-indítása sikertelen. `RELEASE` okok: `idle` (3000 ms parancs nélkül), `stopall`, `link` (BLE
+indítása sikertelen. `RELEASE` okok: `idle` (550 ms parancs nélkül), `stopall`, `link` (BLE
 lekapcsolódás), `servooff` (`servo ... off`), `monitor` (monitor mód), `fault` (fault vagy LEDC-hiba),
 `motor` (DC-motor átvette), `other` (pl. WiFi-szakadás).
 
@@ -386,6 +410,29 @@ Panelon, a kétcsúszkás `servojog`-vezérléssel tapasztalt hibák és amit a 
 DRV8833 hibabemenete a GPIO20-ra; így indításkor nem érik őket UART-jelek. Ezután próba panelon: `servo fork 90` (1500 µs) — ha a villa
 erre is folyamatosan forog, a szervó 360°-os vagy hibás. Minden próba után `log prev`, és a `LOG resets`
 sorból látszik, volt-e közben újraindulás (`BROWNOUT`, `panic`, `*_wdt`).
+
+**Eredmények (2026-12-07, a fenti hibák lezárása).**
+- **Újraindulás nem volt:** a `LOG resets` sorban csak `poweron` (és a feltöltéskori `usb`); a
+  „maguktól járó” szervók nem újraindulási hurokból jöttek.
+- **A jel hibátlan:** `servomeasure` (lent) a lábon 50 Hz-et, 20000 µs periódust és a kért
+  szélességet mérte (pl. 1333 µs, ±1 µs), fix pozícióban és `servojog` közben is.
+- **Darabosság oka:** a 16 számlálós minimális lépés (≈3,5°) → 2-re visszavéve.
+- **„Nem áll meg” oka:** a 3000 ms-os helyzettartás alatt a szervó zúgva tartott; a napló szerint
+  ilyenkor 0,7–1 s után jött a STOP, a firmware magától 3 s-nál engedett volna → 550 ms.
+- **Lassúság oka:** az app a 60°/s-os maximum felét engedte (`JOG_CAP_PERCENT = 50`) → 100.
+- **Áram:** panelon mérve az összáram 43 mA alap, legfeljebb 51–52 mA mozgatás közben.
+
+### Diagnosztika: `servomeasure`
+
+```text
+servo fork 60
+servomeasure fork
+```
+
+Aktív szervójelnél 120 ms-ig mintavételezi a láb szintjét (blokkoló, csak USB-s diagnosztikára),
+és kiírja: `MEASURE fork GPIO0 pulses=6 width_us min=1333 mean=1333 max=1333 period_us min=20000
+max=20000 ledc_freq=50 expected_us=1333`. A szervó tényleges szögét nem méri, csak azt, amit a
+láb kiad. Kikapcsolt jelnél elutasítja.
 
 **Korlátok.** A `diagnostics.hpp` UDP-számlálói (rejected/overwritten/replay_lost/send_drops)
 nem kerülnek a naplóba. A BLE-sor elavulási küszöbe (`Inbox::MaxAgeMs` = 200 ms) a `q` és a

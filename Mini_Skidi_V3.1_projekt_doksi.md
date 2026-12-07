@@ -230,8 +230,15 @@ a PWM-et a másik IN lábra** (`ledcDetach` + `ledcAttach`, Arduino core 3.x). �
    stall-áramot húzhatna.
 2. **Rámpázott indítás** minden motorra és szervóra – a csúcsáramok ne essenek egybe.
 3. **Szervó végállás-ráhagyás:** a szervókat ne told ki a mechanikai végállásig, hagyj 5–10°-ot
-   (különösen a műanyag fogaskerekes SG90-nél).
-4. Amikor szervó mozog, a hajtómotorok dutyját érdemes ideiglenesen limitálni.
+   (különösen a műanyag fogaskerekes SG90-nél). 2026-12-07 óta nincs szoftveres kalibrált határ
+   (a becsült szög elcsúszott), ez a kezelő felelőssége.
+4. ~~Amikor szervó mozog, a hajtómotorok dutyját érdemes ideiglenesen limitálni.~~ 2026-12-07 óta
+   a DC motorok és a szervók egyszerre, limit nélkül járhatnak (a mért összáram 52 mA alatt maradt).
+
+**Vezérlés (2026-12-07):** a PWA-ban fekvő, egy képernyős elrendezés; hajtásjoystick (5 fokozat
+40–100%, arcade keverés, helyben fordulás csak |x| ≥ 0,95 és |y| ≤ 0,45 mellett), kar- és két
+szervójoystick. Firmware-parancsok: `drivejog` (300 ms holtember) és `servojog` (2 számlálós
+lépés, 550 ms tartás). Részletek: SMOKE_TEST.md.
 
 ## 6. Hardveres apróságok
 
@@ -276,4 +283,7 @@ a PWM-et a másik IN lábra** (`ledcDetach` + `ledcAttach`, Arduino core 3.x). �
       irányváltásnál ledcDetach/ledcAttach csere (C3: max 6 LEDC csatorna!)
 - [ ] Első felpróbálás: szervórángás figyelése terhelés alatt → ha van, B-terv (VM az akkura)
 - [x] Szervójelek le a GPIO20/21 UART-lábakról: kanál GPIO1, villa GPIO0, fault GPIO20 (2026-12-07)
-- [ ] Villa: nem áll meg elengedésre, ~1 A terhelés nélkül → `servo fork 90` próba (360°-os vagy hibás szervó?)
+- [x] Villa nem áll meg elengedésre: a 3 s-os helyzettartás okozta → 550 ms (2026-12-07)
+- [x] Darabos szervómozgás: 16 számlálós lépés → 2 (2026-12-07)
+- [x] Joystickos hajtás és kar, motorok + szervók egyszerre, fekvő app (2026-12-07)
+- [ ] Panelpróba az új vezérléssel: előre/hátra irány, kanyar nem tükrözött-e, egyidejű mozgatás
