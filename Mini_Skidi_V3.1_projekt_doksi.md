@@ -140,7 +140,7 @@ Egyéb lábak:
 - **EEP (sleep):** a J1 forrasztási jumpert zárni kell a modulon („Device enable") –
   enélkül a chip alszik. Ha nincs jumper, az EEP lábat 3,3V-ra kötni.
 - **ULT (fault):** open-drain hibajelzés (túlmelegedés/túláram → LOW). Maradhat bekötetlen,
-  vagy GPIO-ra belső felhúzással (lásd 4.2).
+  vagy a GPIO20-ra belső felhúzással (lásd 4.2).
 - **VCC:** 5V sín (a 2,7–10,8V tartományba belefér), GND közös mindennel. A DRV8833-nak
   a TB6612-vel ellentétben **nincs külön logikai tápja**: ez az egy VCC hajtja a kimeneteket
   és a logikát is. Ha nincs bekötve vagy 2,7V alá esik, az UVLO minden kimenetet letilt,
@@ -172,8 +172,8 @@ jobb = TB6612 (hajtás) + szervók):
 | 4 | DRV8833 IN1+IN3 – karmotor | párhuzamosított csatornák, rögtön a 3V3 alatt |
 | 3 | DRV8833 IN2+IN4 – karmotor | |
 | 2 | NE használd | strapping láb |
-| 1 | DRV8833 ULT (fault) bemenet | opció / tartalék, belső felhúzással |
-| 0 | Tartalék | nincs használva; nincs akkufeszültség-mérés |
+| 1 | Kanálszervó (MG90S) jel | 50 Hz LEDC; 2026-12-07 óta (előtte GPIO20) |
+| 0 | Villaszervó (SG90) jel | 50 Hz LEDC; 2026-12-07 óta (előtte GPIO21) |
 
 **Jobb oldali pinsor** (fentről lefelé: GPIO5, 6, 7, 8, 9, 10, 20, 21) – TB6612 + szervók:
 
@@ -185,15 +185,15 @@ jobb = TB6612 (hajtás) + szervók):
 | 8 | Beépített LED (státusz) | invertált logika, strapping – csak LED-nek |
 | 9 | NE használd | BOOT gomb |
 | 10 | TB6612 BIN2 – jobb hajtás | a GPIO7 párja (LED/BOOT átugorva) |
-| 20 | Kanálszervó (MG90S) jel | 50 Hz LEDC; UART láb, de a programozás natív USB-n megy |
-| 21 | Villaszervó (SG90) jel | 50 Hz LEDC |
+| 20 | DRV8833 ULT (fault) bemenet | opció, belső felhúzással; 2026-12-07 óta (előtte GPIO1) |
+| 21 | Szabad | UART0 TX: indításkor a ROM-üzenetek kimennek rajta, szervóra nem jó |
 
 Megjegyzések:
-- GPIO0 tartalék, ebben a projektben nincs akkufeszültség-mérés.
 - **A GPIO20/21 a C3 UART0 lábai (RX/TX).** Amíg a program nem fogja őket (ESP táp nélkül,
   indulás, újraindulás), lebegnek vagy HIGH-ok, és indításkor a ROM-bootloader üzenetei is
   kimennek a TX-en (GPIO21 = villa). A szervók ilyenkor maguktól mozoghatnak (2026-12-07,
-  labortápos próbán megfigyelve). Megoldás: **10 kΩ lehúzó** mindkét szervójel és GND közé.
+  labortápos próbán megfigyelve). Ezért 2026-12-07-én a szervójeleket a GPIO1 (kanál) és
+  GPIO0 (villa) lábra tettük, a hibabemenetet pedig a GPIO20-ra.
   Részletek: SMOKE_TEST.md, „Szervó-hibaesetek”.
 - Így a DRV8833 minden vezetéke (IN-ek + ULT) a bal oldalra, a TB6612 mind a négy
   vezérlőlába a jobb oldalra fut – PCB-nként egy kábelköteg.
@@ -275,5 +275,5 @@ a PWM-et a másik IN lábra** (`ledcDetach` + `ledcAttach`, Arduino core 3.x). �
 - [ ] Kód: GPIO kiosztás a 4.2 táblázat szerint, LEDC 20kHz + duty-limitek, kar-timeout,
       irányváltásnál ledcDetach/ledcAttach csere (C3: max 6 LEDC csatorna!)
 - [ ] Első felpróbálás: szervórángás figyelése terhelés alatt → ha van, B-terv (VM az akkura)
-- [ ] 10 kΩ lehúzó a GPIO20/21 szervójelekre (UART-lábak, indításkor/táp nélkül lebegnek)
+- [x] Szervójelek le a GPIO20/21 UART-lábakról: kanál GPIO1, villa GPIO0, fault GPIO20 (2026-12-07)
 - [ ] Villa: nem áll meg elengedésre, ~1 A terhelés nélkül → `servo fork 90` próba (360°-os vagy hibás szervó?)

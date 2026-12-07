@@ -3,6 +3,9 @@
 #include <iostream>
 #include <regex>
 
+constexpr uint8_t kBucketPin = smoke::PIN_BUCKET_SERVO;
+constexpr uint8_t kForkPin = smoke::PIN_FORK_SERVO;
+
 #ifdef MINI_SKIDI_BLE_CONSOLE
 namespace ble_console {
 
@@ -103,7 +106,7 @@ void input(const std::string& text) {
 }
 void stopped() {
   assert(!anyMotorActive() && !anyServoActive());
-  for (auto pin : {3, 4, 5, 6, 7, 10, 20, 21}) assert(pinDuty[pin] == 0);
+  for (auto pin : {3, 4, 5, 6, 7, 10, int(kBucketPin), int(kForkPin)}) assert(pinDuty[pin] == 0);
 }
 
 void udpControl(const std::string& text, uint32_t address = 0x01020304, uint16_t port = 43210) {
@@ -519,11 +522,11 @@ void servoJogTests() {
   // jog of T ms covers rate*T minus rate^2/(2*accel) (7.5 deg at 60 deg/s) from the 90 deg start.
   static_assert(smoke::SERVO_JOG_MAX_DPS == 60 && smoke::SERVO_JOG_ACCEL_DPS2 == 240, "expected values assume 60 deg/s, 240 deg/s^2");
   reset(); command("servojog 100 0");
-  assert(bucketServo.isJogging() && !forkServo.isActive() && !pinAttached[21]);
-  assert(pinDuty[20] == dutyFor(90000) && attachCalls == 1); // First engagement writes the start directly.
+  assert(bucketServo.isJogging() && !forkServo.isActive() && !pinAttached[kForkPin]);
+  assert(pinDuty[kBucketPin] == dutyFor(90000) && attachCalls == 1); // First engagement writes the start directly.
   jogFor("servojog 100 0", 1000);
   assert(estimateMdeg("bucket") == 90000 + 60000 - 7500 && rampMdeg(60000) == 7500);
-  assert(dutyNear(20, 142500) && pinDuty[20] != 0);
+  assert(dutyNear(kBucketPin, 142500) && pinDuty[kBucketPin] != 0);
   reset(); jogFor("servojog 10 0", 1000); assert(estimateMdeg("bucket") == 96000 - 75);
   reset(); jogFor("servojog 1 0", 1000); assert(estimateMdeg("bucket") == 90600 - 1); // Sub-step remainders accumulate (-0.75).
   reset(); jogFor("servojog -1 0", 1000); assert(estimateMdeg("bucket") == 89400 + 1);
@@ -541,51 +544,51 @@ void servoJogTests() {
 
   // Calibration limits: bucket 0..180, fork 0..90; a pushed stick just stays at the limit.
   reset(); jogFor("servojog -100 0", 3000);
-  assert(estimateMdeg("bucket") == 0 && pinDuty[20] == 819 && bucketServo.isJogging());
+  assert(estimateMdeg("bucket") == 0 && pinDuty[kBucketPin] == 819 && bucketServo.isJogging());
   reset(); jogFor("servojog 100 0", 3000);
-  assert(estimateMdeg("bucket") == 180000 && pinDuty[20] == 1638 && bucketServo.isJogging());
+  assert(estimateMdeg("bucket") == 180000 && pinDuty[kBucketPin] == 1638 && bucketServo.isJogging());
   reset(); jogFor("servojog 0 100", 1000);
-  assert(estimateMdeg("fork") == 90000 && pinDuty[21] == 1229 && forkServo.isJogging());
+  assert(estimateMdeg("fork") == 90000 && pinDuty[kForkPin] == 1229 && forkServo.isJogging());
   jogFor("servojog 0 100", 1000); assert(estimateMdeg("fork") == 90000);
   // Pushed into the stop the rate stays 0, so the reversal eases away from it from rest:
   // 0.5 * 240 deg/s^2 * (0.1 s)^2 = 1.2 deg.
   jogFor("servojog 0 -100", 100); assert(estimateMdeg("fork") == 90000 - 1200);
   reset(); jogFor("servojog 0 -100", 1000);
-  assert(estimateMdeg("fork") == 0 && pinDuty[21] == 819);
+  assert(estimateMdeg("fork") == 0 && pinDuty[kForkPin] == 819);
   reset(); command("servo fork 120"); stopped(); assert(attachCalls == 0);
   command("servo fork 91"); stopped(); assert(attachCalls == 0);
-  command("servo fork 90"); assert(forkServo.isActive() && pinDuty[21] == 1229);
+  command("servo fork 90"); assert(forkServo.isActive() && pinDuty[kForkPin] == 1229);
   command("stop all"); stopped();
 
   // Deadman and hold: 500 ms after the last accepted jog the target rate is 0 (eased stop), the
   // signal stays on and holds the position, and it is released 3000 ms after the last jog.
   static_assert(smoke::SERVO_JOG_HOLD_MS == 500 && smoke::SERVO_JOG_IDLE_RELEASE_MS == 3000, "expected values assume 500/3000 ms");
   reset(); command("servojog 50 0");
-  clockMs = 499; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[20]);
+  clockMs = 499; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
   assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") == 90000 + 14970 - 1875);
-  clockMs = 500; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[20]); // Deadman: no release.
+  clockMs = 500; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin]); // Deadman: no release.
   clockMs = 624; serviceSafety(); assert(estimateMdeg("bucket") < 105000); // Still easing down (125 ms).
-  clockMs = 625; serviceSafety(); assert(estimateMdeg("bucket") == 105000 && pinDuty[20] == dutyFor(105000));
-  clockMs = 2999; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[20] && pinDuty[20] == dutyFor(105000));
+  clockMs = 625; serviceSafety(); assert(estimateMdeg("bucket") == 105000 && pinDuty[kBucketPin] == dutyFor(105000));
+  clockMs = 2999; serviceSafety(); assert(bucketServo.isJogging() && pinAttached[kBucketPin] && pinDuty[kBucketPin] == dutyFor(105000));
   assert(drainJog().empty() && estimateMdeg("bucket") == 105000);
-  clockMs = 3000; serviceSafety(); stopped(); assert(allOutputsReleased() && pinAttached[20] == false);
+  clockMs = 3000; serviceSafety(); stopped(); assert(allOutputsReleased() && pinAttached[kBucketPin] == false);
   assert(drainJog() == "JOG bucket released at 105.0 deg\n" && estimateMdeg("bucket") == 105000);
   // A late loop integrates neither past the deadman (rate 0) nor the release.
   reset(); command("servojog 50 0"); clockMs = 499; serviceSafety(); clockMs = 5000; serviceSafety(); stopped();
   assert(estimateMdeg("bucket") == 105000);
   // The held position keeps the same pulse: no drift, no peripheral writes after the stop.
-  reset(); command("servojog 50 0"); clockMs = 700; serviceSafety(); assert(pinDuty[20] == dutyFor(105000));
+  reset(); command("servojog 50 0"); clockMs = 700; serviceSafety(); assert(pinDuty[kBucketPin] == dutyFor(105000));
   {
-    unsigned writes = 0; const int before = pinDuty[20];
-    for (clockMs = 701; clockMs < 3000; clockMs += 3) { serviceSafety(); writes += pinDuty[20] != before; }
+    unsigned writes = 0; const int before = pinDuty[kBucketPin];
+    for (clockMs = 701; clockMs < 3000; clockMs += 3) { serviceSafety(); writes += pinDuty[kBucketPin] != before; }
     assert(writes == 0 && estimateMdeg("bucket") == 105000 && bucketServo.isJogging());
   }
   // 0% holds the position (signal stays on) until 3000 ms after that last command.
   reset(); command("servojog 50 0"); clockMs = 200; command("servojog 0 0");
   assert(bucketServo.isJogging() && !forkServo.isActive());
   clockMs = 699; serviceSafety(); assert(bucketServo.isJogging() && estimateMdeg("bucket") == 96000);
-  assert(pinDuty[20] == dutyFor(96000));
-  clockMs = 700; serviceSafety(); assert(bucketServo.isJogging() && pinDuty[20] == dutyFor(96000));
+  assert(pinDuty[kBucketPin] == dutyFor(96000));
+  clockMs = 700; serviceSafety(); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(96000));
   clockMs = 3199; serviceSafety(); assert(bucketServo.isJogging());
   clockMs = 3200; serviceSafety(); stopped(); assert(estimateMdeg("bucket") == 96000);
   // Idle servos are not engaged by 0%, and status keeps its format.
@@ -593,10 +596,10 @@ void servoJogTests() {
   command("servojog 10 0"); clockMs = 500; serviceSafety(); assert(bucketServo.isJogging());
   clockMs = 3000; serviceSafety(); stopped();
   Serial.output.clear(); printStatus(); for (int i = 0; i < 120; ++i) Console.flush();
-  assert(Serial.output.find("  servo bucket: signal off, last signal=93.000 deg/1516 us (not measured), GPIO20") != std::string::npos);
-  assert(Serial.output.find("  servo fork: signal off, last signal=0.000 deg/0 us (position unknown), GPIO21") != std::string::npos);
+  assert(Serial.output.find("  servo bucket: signal off, last signal=93.000 deg/1516 us (not measured), GPIO1") != std::string::npos);
+  assert(Serial.output.find("  servo fork: signal off, last signal=0.000 deg/0 us (position unknown), GPIO0") != std::string::npos);
   reset(); command("servojog 10 0"); Serial.output.clear(); printStatus(); for (int i = 0; i < 120; ++i) Console.flush();
-  assert(Serial.output.find("  servo bucket: signal active, last signal=90.000 deg/1500 us (not measured), GPIO20") != std::string::npos);
+  assert(Serial.output.find("  servo bucket: signal active, last signal=90.000 deg/1500 us (not measured), GPIO1") != std::string::npos);
 
   // A refresh moves both deadlines silently.
   reset(); command("servojog 20 0"); clockMs = 400; command("servojog 20 0");
@@ -636,7 +639,7 @@ void servoJogTests() {
   // 60 deg/s until the 900 ms deadman, eased up and down: 54 deg, as the rates are symmetric.
   assert(estimateMdeg("bucket") == 90000 + 54000);
   drainOutput(); attachCalls = 0; command("servojog 10 0");
-  assert(bucketServo.isJogging() && attachCalls == 1 && pinDuty[20] == dutyFor(144000));
+  assert(bucketServo.isJogging() && attachCalls == 1 && pinDuty[kBucketPin] == dutyFor(144000));
   assert(drainJog() == "JOG bucket engaged\n" && estimateMdeg("bucket") == 144000);
   clockMs += 1; serviceSafety(); command("stop all"); stopped();
   // The plain command keeps its 1 s rest after a jog release.
@@ -647,15 +650,15 @@ void servoJogTests() {
   // A plain command also sets the estimate that a later jog starts from.
   clockMs += 1000; command("servo bucket 30"); assert(bucketServo.isActive());
   clockMs += 600; serviceSafety(); clockMs += 400; serviceSafety(); stopped();
-  command("servojog 10 0"); assert(pinDuty[20] == dutyFor(30000)); command("stop all");
+  command("servojog 10 0"); assert(pinDuty[kBucketPin] == dutyFor(30000)); command("stop all");
   // A plain `servo` command while a jog is held is rejected (the held jog is not interrupted).
   reset(); command("servojog 50 0"); clockMs = 1000; serviceSafety();
-  command("servo bucket 60"); assert(bucketServo.isJogging() && pinDuty[20] == dutyFor(105000));
+  command("servo bucket 60"); assert(bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(105000));
   command("servo bucket off"); stopped(); // `servo off` releases a held jog at once.
 
   // First engagement uses the per-servo default start estimate.
   reset(); command("servojog 0 10"); assert(forkServo.isJogging() && !bucketServo.isActive());
-  assert(pinDuty[21] == dutyFor(45000) && estimateMdeg("fork") == 45000);
+  assert(pinDuty[kForkPin] == dutyFor(45000) && estimateMdeg("fork") == 45000);
   assert(estimateMdeg("bucket") == 0);  // Bucket stays "position unknown".
   command("stop all"); stopped();
 
@@ -665,7 +668,7 @@ void servoJogTests() {
   assert(estimateMdeg("bucket") == 90000 + 1200 && estimateMdeg("fork") == 45000 + 1200); // 0.5*240*0.1^2 deg.
   command("servojog 0 0"); stopped(); // Rate 0 after stop all: nothing re-engages.
   reset(); command("servojog 50 50"); clockMs = 100; serviceSafety();
-  command("servo bucket off"); assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[20]);
+  command("servo bucket off"); assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[kBucketPin]);
   clockMs = 300; serviceSafety(); assert(!bucketServo.isActive() && estimateMdeg("bucket") == 90000 + 1200);
   command("servo fork off"); stopped();
   reset(); command("servojog 50 50"); faultPinValue = LOW; serviceSafety(); stopped();
@@ -692,7 +695,7 @@ void servoJogTests() {
   assert(!anyServoActive() && attachCalls == 1 && leftMotor.isActive());
   command("stop all"); stopped();
   reset(); command("servojog 10 0"); command("motor left forward");  // A motor command takes over a jog-held servo.
-  assert(leftMotor.isActive() && !anyServoActive() && !pinAttached[20]);
+  assert(leftMotor.isActive() && !anyServoActive() && !pinAttached[kBucketPin]);
   command("stop all"); stopped();
   reset(); command("servo bucket 90"); command("motor left forward");  // A plain servo command is not taken over.
   assert(!anyMotorActive() && bucketServo.isActive() && !bucketServo.isJogging());
@@ -758,12 +761,12 @@ void servoJogEasingTests() {
     for (uint32_t i = 0; i < ms; ++i) {
       if (text != nullptr && clockMs >= next) { command(text); next += refresh; }
       ++clockMs; serviceSafety();
-      e.push_back(est()); d.push_back(pinDuty[20]);
+      e.push_back(est()); d.push_back(pinDuty[kBucketPin]);
     }
   };
   auto begin = [&](const char* first) {
     reset(); command(first); drainOutput(); electricalEvents.clear();
-    e.assign(1, est()); d.assign(1, pinDuty[20]);
+    e.assign(1, est()); d.assign(1, pinDuty[kBucketPin]);
   };
   auto velocity = [&](size_t t) { return e[t] - e[t - 1]; };  // mdeg per ms == deg/s
 
@@ -792,7 +795,7 @@ void servoJogEasingTests() {
     if (t > 650 && t <= 850) { const long gain = velocity(t) - velocity(t - 50); assert(gain >= -14 && gain <= -10); }
   }
   assert(velocity(600) == 60 && velocity(851) == 0 && e[850] == steady + 7500 && e[1100] == e[850]);
-  assert(pinDuty[20] == dutyFor(e[1100]) && bucketServo.isJogging());
+  assert(pinDuty[kBucketPin] == dutyFor(e[1100]) && bucketServo.isJogging());
   {
     unsigned afterStop = 0;
     for (size_t t = 851; t <= 1100; ++t) afterStop += d[t] != d[850];
@@ -820,9 +823,9 @@ void servoJogEasingTests() {
 
   // Deadband-friendly duty: a move of less than 3 counts is not written while moving.
   begin("servojog 1 0"); run("servojog 1 0", 480);  // 0.6 deg/s: ~0.29 deg = 1.3 counts in 480 ms.
-  assert(pwmWrites() == 0 && pinDuty[20] == dutyFor(90000));
+  assert(pwmWrites() == 0 && pinDuty[kBucketPin] == dutyFor(90000));
   run(nullptr, 450);  // Last command at 400 ms: deadman at 900 ms, rate eased to 0: one exact write.
-  assert(pinDuty[20] == dutyFor(est()) && est() > 90000 && pwmWrites() <= 1);
+  assert(pinDuty[kBucketPin] == dutyFor(est()) && est() > 90000 && pwmWrites() <= 1);
   assert(bucketServo.isJogging());
   // Faster: every rewrite moves the pulse by at least 3 counts; the pulse never lags 3 counts or more.
   begin("servojog 5 0"); run("servojog 5 0", 2000);
@@ -835,7 +838,7 @@ void servoJogEasingTests() {
     assert(pwmWrites() == writes && writes >= 1 && writes <= 3);  // 3 deg/s = 13.6 counts/s: ~1-2 writes of 16 counts.
   }
   run(nullptr, 1000);  // Deadman, eased stop: the exact value is written.
-  assert(pinDuty[20] == dutyFor(est()));
+  assert(pinDuty[kBucketPin] == dutyFor(est()));
 
   // The held position at 0% target does not drift and does not touch the peripheral.
   begin("servojog 50 0"); run("servojog 50 0", 300);
@@ -843,17 +846,17 @@ void servoJogEasingTests() {
   assert(velocity(699) == 0);
   electricalEvents.clear();
   run("servojog 0 0", 1500, 200);
-  assert(pwmWrites() == 0 && e.back() == e[700] && pinDuty[20] == dutyFor(e[700]) && bucketServo.isJogging());
-  assert(bucketServo.isJogging() && pinAttached[20]);
+  assert(pwmWrites() == 0 && e.back() == e[700] && pinDuty[kBucketPin] == dutyFor(e[700]) && bucketServo.isJogging());
+  assert(bucketServo.isJogging() && pinAttached[kBucketPin]);
 
   // Rate deadman: with no refresh the target rate drops to 0 after 500 ms (eased stop), the
   // signal stays attached and holds, then it is released 3000 ms after the last command.
   begin("servojog 100 0"); run(nullptr, 800);
   assert(velocity(499) == 60 && velocity(500) == 60 && velocity(520) <= 56 && velocity(520) >= 54);
   assert(velocity(749) <= 1 && velocity(751) == 0 && e[800] == 90000 + 60 * 500 - 0);  // 7.5 deg lost up, regained down.
-  assert(bucketServo.isJogging() && pinAttached[20] && pinDuty[20] == dutyFor(e[800]));
-  run(nullptr, 2199); assert(bucketServo.isJogging() && pinAttached[20]); // t = 2999 ms
-  run(nullptr, 1); stopped(); assert(!pinAttached[20] && e.back() == e[800]);
+  assert(bucketServo.isJogging() && pinAttached[kBucketPin] && pinDuty[kBucketPin] == dutyFor(e[800]));
+  run(nullptr, 2199); assert(bucketServo.isJogging() && pinAttached[kBucketPin]); // t = 2999 ms
+  run(nullptr, 1); stopped(); assert(!pinAttached[kBucketPin] && e.back() == e[800]);
   // Refreshing within the 500 ms keeps the rate; the 3 s hold restarts from the last refresh.
   begin("servojog 100 0"); run("servojog 100 0", 450, 450); run("servojog 100 0", 450, 450);
   assert(velocity(900) == 60);
@@ -862,10 +865,10 @@ void servoJogEasingTests() {
 
   // Engaging again within the hold does not jump: no rewrite, and it moves on from the same pulse.
   begin("servojog 100 0"); run("servojog 100 0", 400); run("servojog 0 0", 400);
-  const int heldDuty = pinDuty[20]; const long heldEstimate = est();
+  const int heldDuty = pinDuty[kBucketPin]; const long heldEstimate = est();
   electricalEvents.clear(); attachCalls = 0;
   command("servojog -100 0");
-  assert(pwmWrites() == 0 && attachCalls == 0 && est() == heldEstimate && pinDuty[20] == heldDuty);
+  assert(pwmWrites() == 0 && attachCalls == 0 && est() == heldEstimate && pinDuty[kBucketPin] == heldDuty);
   d.assign(1, heldDuty); e.assign(1, heldEstimate);
   run("servojog -100 0", 300);
   for (size_t t = 1; t < d.size(); ++t) assert(std::abs(d[t] - d[t - 1]) <= static_cast<int>(smoke::SERVO_JOG_MIN_STEP_COUNTS) + 1); // Steps no larger than the threshold.
@@ -874,13 +877,13 @@ void servoJogEasingTests() {
 
   // Limits clamp while easing: the estimate never passes the stop, ends exact, then holds.
   reset(); assert(bucketServo.setLimits(0, 92)); command("servojog 100 0"); drainOutput();
-  electricalEvents.clear(); e.assign(1, est()); d.assign(1, pinDuty[20]);
+  electricalEvents.clear(); e.assign(1, est()); d.assign(1, pinDuty[kBucketPin]);
   run("servojog 100 0", 400);
   {
     size_t hit = 0; long highest = 0;
     for (size_t t = 0; t < e.size(); ++t) { if (e[t] > highest) highest = e[t]; if (hit == 0 && e[t] == 92000) hit = t; }
     assert(highest == 92000 && hit > 100 && hit < 250);  // Clamped while still easing up (~129 ms).
-    assert(e.back() == 92000 && pinDuty[20] == dutyFor(92000) && velocity(400) == 0);
+    assert(e.back() == 92000 && pinDuty[kBucketPin] == dutyFor(92000) && velocity(400) == 0);
     unsigned writesAfter = 0;
     for (size_t t = hit; t < d.size(); ++t) writesAfter += d[t] != d[hit];
     assert(writesAfter == 0);
@@ -889,29 +892,29 @@ void servoJogEasingTests() {
   assert(e.back() == 92000 - 1200);
   // Easing down into a limit stops there too (no overshoot from the remaining rate).
   reset(); assert(bucketServo.setLimits(0, 95)); command("servojog 100 0"); drainOutput();
-  e.assign(1, est()); d.assign(1, pinDuty[20]);
+  e.assign(1, est()); d.assign(1, pinDuty[kBucketPin]);
   run("servojog 100 0", 200);  // 94.8 deg, still easing up at 200 ms (48 deg/s), 0.2 deg from the stop.
   run("servojog 0 0", 400);
   { long highest = 0; for (long v : e) if (v > highest) highest = v; assert(highest == 95000 && e.back() == 95000); }
-  assert(pinDuty[20] == dutyFor(95000));
+  assert(pinDuty[kBucketPin] == dutyFor(95000));
 
   // Calibration while easing uses the current estimate (rounded), and after the eased stop too.
   begin("servojog 100 0"); run("servojog 100 0", 100);  // 91.2 deg, rate 24 deg/s.
   assert(est() == 91200 && cal("servocal bucket min") == "CAL bucket min=93\n");
-  assert(bucketServo.isJogging() && est() == 93000 && pinDuty[20] == dutyFor(93000));
+  assert(bucketServo.isJogging() && est() == 93000 && pinDuty[kBucketPin] == dutyFor(93000));
   begin("servojog 100 0"); run("servojog 100 0", 300); run("servojog 0 0", 300);  // 90 + 18 - 7.5 + 7.5
   assert(est() == 90000 + 18000 && cal("servocal bucket max") == "CAL bucket max=106\n");
-  assert(bucketServo.maxAngle() == 106 && est() == 106000 && pinDuty[20] == dutyFor(106000));
+  assert(bucketServo.maxAngle() == 106 && est() == 106000 && pinDuty[kBucketPin] == dutyFor(106000));
 
   // Immediate releases while the position is merely held (rate 0, well inside the 3 s).
   auto held = [&](const char* text) {
     reset(); command(text); clockMs = 1000; serviceSafety();
-    assert(bucketServo.isJogging() && forkServo.isJogging() && pinAttached[20] && pinAttached[21]);
+    assert(bucketServo.isJogging() && forkServo.isJogging() && pinAttached[kBucketPin] && pinAttached[kForkPin]);
     assert(estimateMdeg("bucket") == 105000 && estimateMdeg("fork") == 45000 + 15000);
   };
   held("servojog 50 50"); command("stop all"); stopped(); assert(estimateMdeg("bucket") == 105000);
   held("servojog 50 50"); command("servo bucket off");
-  assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[20]); command("servo fork off"); stopped();
+  assert(!bucketServo.isActive() && forkServo.isJogging() && !pinAttached[kBucketPin]); command("servo fork off"); stopped();
   held("servojog 50 50"); faultPinValue = LOW; serviceSafety(); stopped();
   held("servojog 50 50"); command("motor left forward"); assert(leftMotor.isActive() && !anyServoActive());  // The motor takes over.
   command("stop all"); stopped();
@@ -975,7 +978,7 @@ void servoCalTests() {
   out = cal("servocal bucket min");
   assert(out == "CAL bucket min=102\n"); // Exactly one line.
   assert(bucketServo.minAngle() == 102 && bucketServo.maxAngle() == 180 && bucketServo.isCalibrated());
-  assert(estimateMdeg("bucket") == 102000 && !pinAttached[20]); stopped();
+  assert(estimateMdeg("bucket") == 102000 && !pinAttached[kBucketPin]); stopped();
   assert(limitsLine() == "servo limits: bucket 102..180 (calibrated), fork 0..90 (default)");
   assert(Preferences::store.size() == 2 && Preferences::store["bucketMin"] == 102 && Preferences::store["bucketMax"] == 180);
   out = cal("servocal bucket max"); // Estimate 102 would make max 100 < min: crossing.
@@ -1051,26 +1054,26 @@ void servoCalTests() {
   command("servo bucket 98"); assert(bucketServo.isActive()); command("servo bucket off");
   reset(); moveTo("bucket", 100); command("servocal bucket min"); // jog can not go below 102
   clockMs += 100; jogFor("servojog -100 0", 1000);
-  assert(estimateMdeg("bucket") == 102000 && pinDuty[20] == dutyFor(102000));
+  assert(estimateMdeg("bucket") == 102000 && pinDuty[kBucketPin] == dutyFor(102000));
   jogFor("servojog 100 0", 100); assert(estimateMdeg("bucket") == 102000 + 1200); // Eases away from the stop.
   reset(); moveTo("fork", 90); command("servocal fork max"); // 0..88
-  jogFor("servojog 0 100", 1000); assert(estimateMdeg("fork") == 88000 && pinDuty[21] == dutyFor(88000));
+  jogFor("servojog 0 100", 1000); assert(estimateMdeg("fork") == 88000 && pinDuty[kForkPin] == dutyFor(88000));
   // First jog engagement clamps the default start estimates into the active limits.
   reset(); assert(bucketServo.setLimits(100, 170) && forkServo.setLimits(10, 30));
   command("servojog 10 10");
   assert(estimateMdeg("bucket") == 100000 && estimateMdeg("fork") == 30000);
-  assert(pinDuty[20] == dutyFor(100000) && pinDuty[21] == dutyFor(30000)); command("stop all");
+  assert(pinDuty[kBucketPin] == dutyFor(100000) && pinDuty[kForkPin] == dutyFor(30000)); command("stop all");
   reset(); assert(bucketServo.setLimits(0, 80)); command("servojog 10 0");
   assert(estimateMdeg("bucket") == 80000);
 
   // Allowed while the servo is jog-engaged: the estimate is clamped and rewritten at once.
   reset(); command("servojog 10 0"); // Engaged, estimate 90 (start).
   out = cal("servocal bucket min");
-  assert(out == "CAL bucket min=92\n" && bucketServo.isJogging() && pinDuty[20] == dutyFor(92000));
+  assert(out == "CAL bucket min=92\n" && bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(92000));
   assert(estimateMdeg("bucket") == 92000);
   reset(); command("servojog 10 0");
   out = cal("servocal bucket max");
-  assert(out == "CAL bucket max=88\n" && bucketServo.isJogging() && pinDuty[20] == dutyFor(88000));
+  assert(out == "CAL bucket max=88\n" && bucketServo.isJogging() && pinDuty[kBucketPin] == dutyFor(88000));
   out = cal("servocal bucket reset");
   assert(out == "CAL bucket reset\n" && bucketServo.isJogging() && !bucketServo.isCalibrated());
   command("stop all");
@@ -1672,7 +1675,7 @@ void bleJogTests() {
   // and a monitor transition still release at once.
   reset(); setup(); loop();
   bleCommand("servojog 50 50"); clockMs = 1000; loop();
-  assert(bucketServo.isJogging() && forkServo.isJogging() && bleMotionActive && pinAttached[20]);
+  assert(bucketServo.isJogging() && forkServo.isJogging() && bleMotionActive && pinAttached[kBucketPin]);
   ble_console::testInbox.endSession(); ble_console::testInbox.beginSession();
   loop(); stopped(); assert(!bleMotionActive);
   bleCommand("servojog 50 0"); clockMs = 2000; loop(); assert(bucketServo.isJogging());
@@ -1961,18 +1964,18 @@ int main() {
     command(bad); stopped(); assert(attachCalls == 0);
   }
   input("SeRvO bucket 90\r\n");
-  assert(bucketServo.isActive() && pinDuty[20] == 1229 && !allOutputsReleased());
-  assert(pinFrequency[20] == 50 && pinResolution[20] == 14);
+  assert(bucketServo.isActive() && pinDuty[kBucketPin] == 1229 && !allOutputsReleased());
+  assert(pinFrequency[kBucketPin] == 50 && pinResolution[kBucketPin] == 14);
   command("motor left forward"); command("servo fork 90"); command("servo bucket 120");
   assert(attachCalls == 1 && !anyMotorActive() && !forkServo.isActive());
   clockMs = 999; serviceSafety(); assert(bucketServo.isActive());
   clockMs = 1000; serviceSafety(); stopped(); assert(allOutputsReleased());
   clockMs = 1999; command("servo bucket 120"); stopped();
-  clockMs = 2000; command("servo bucket 120"); assert(pinDuty[20] == 1229);
-  clockMs = 2250; serviceSafety(); assert(pinDuty[20] == 1297); // 105deg / 1583us.
-  clockMs = 2500; serviceSafety(); assert(pinDuty[20] == 1365); // 120deg / 1666us.
+  clockMs = 2000; command("servo bucket 120"); assert(pinDuty[kBucketPin] == 1229);
+  clockMs = 2250; serviceSafety(); assert(pinDuty[kBucketPin] == 1297); // 105deg / 1583us.
+  clockMs = 2500; serviceSafety(); assert(pinDuty[kBucketPin] == 1365); // 120deg / 1666us.
   command("stop all"); stopped();
-  command("servo fork 60"); assert(pinDuty[21] == 1092); // First target directly:1333us.
+  command("servo fork 60"); assert(pinDuty[kForkPin] == 1092); // First target directly:1333us.
   otaInProgress = true; command("servo fork off"); stopped(); // Release is always available.
   command("servo bucket 90"); stopped(); otaInProgress = false;
   command("motor left forward"); assert(leftMotor.isActive());
@@ -2011,7 +2014,7 @@ int main() {
     assert(attachCalls == beforeFailedStart); stopped();
   }
   reset(); command("servo fork 90"); failWrite = failDetach = true;
-  command("servo fork off"); assert(pinDuty[21] == 1229 && !allOutputsReleased());
+  command("servo fork off"); assert(pinDuty[kForkPin] == 1229 && !allOutputsReleased());
   assert(ledcFailureLatched);
   wirelessReady = true; loop(); assert(ArduinoOTA.handles == 0);
   for (int i = 0; i < 40; ++i) Console.flush();

@@ -18,7 +18,7 @@
 namespace smoke {
 
 // GPIO2 and GPIO9 are intentionally unused ESP32-C3 strapping pins.
-constexpr uint8_t PIN_ARM_FAULT = 1;
+constexpr uint8_t PIN_ARM_FAULT = 20;  // Moved from GPIO1 on 2026-12-07 (GPIO1 now drives the bucket servo).
 constexpr uint8_t PIN_ARM_IN1 = 4;
 constexpr uint8_t PIN_ARM_IN2 = 3;
 constexpr uint8_t PIN_LEFT_IN1 = 5;
@@ -27,8 +27,8 @@ constexpr uint8_t PIN_RIGHT_IN1 = 7;
 constexpr uint8_t PIN_RIGHT_IN2 = 10;
 
 constexpr uint8_t PIN_STATUS_LED = 8;
-constexpr uint8_t PIN_BUCKET_SERVO = 20;
-constexpr uint8_t PIN_FORK_SERVO = 21;
+constexpr uint8_t PIN_BUCKET_SERVO = 1;  // Off the UART0 pins: GPIO20/21 glitched the servos at boot.
+constexpr uint8_t PIN_FORK_SERVO = 0;
 
 constexpr bool LEFT_DIRECTION_INVERTED = false;
 constexpr bool RIGHT_DIRECTION_INVERTED = false;

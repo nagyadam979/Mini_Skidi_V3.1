@@ -3,7 +3,7 @@
 Az alapértelmezett firmware USB-s vagy közvetlen telefonos BLE-konzolról vezérli a bal és
 jobb hajtómotort, a kart, a kanál- és a villaszervót. A monitor módban elérhető
 a **nyers TCP** konzol, az UDP-hibamonitor és az OTA. Bekapcsoláskor nincs automatikus
-mozgás vagy szervó-PWM; a GPIO20/21 jelvezeték LOW. A LED és GPIO0 nem inicializálódik.
+mozgás vagy szervó-PWM; a GPIO1/0 szervójel LOW. A LED nem inicializálódik.
 
 ## Fordítás és ellenőrzés
 
@@ -99,7 +99,7 @@ servocal bucket min
 stop all
 ```
 
-`bucket`: MG90S, GPIO20; `fork`: SG90, GPIO21. A `servo bucket <szög>` kiadható szoftveres
+`bucket`: MG90S, GPIO1; `fork`: SG90, GPIO0 (2026-12-07 előtt GPIO20/21). A `servo bucket <szög>` kiadható szoftveres
 szöge **0–180°**, a `servo fork <szög>` szöge **0–90°** (a 90° feletti villaszöget a
 firmware elutasítja; a határ az `include/smoke_config.hpp` `FORK_MAX_ANGLE` értéke).
 Egy parancs legfeljebb **1000 ms-ig** ad jelet, utána automatikusan leválasztja;
@@ -363,10 +363,10 @@ Panelon, a kétcsúszkás `servojog`-vezérléssel tapasztalt hibák és amit a 
 | 1 | Szaggatott mozgás; néha nem indul, aztán hirtelen nagyot fordul | 1. panelnapló: a parancsok 90–135 ms-onként érkeznek, nincs `BLEDROP`, `JOGREJ`, `CMDDROP`, `LOOPGAP`; elengedés után a becslés ≤ 125 ms-on belül megáll | A BLE-átvitel és a firmware-időzítés rendben van; a hiba a szervó fizikai viselkedésében vagy a jelében keresendő |
 | 2 | A villa elengedés után sem áll meg, zúg/mozog, terhelés nélkül is kb. 1 A-t vesz fel; többször `stop all` kellett | 2. panelnapló (16 lépéses duty után): villa kalibrált határa 28..88°, `LIMIT fork min est=28.0` ismétlődik, közben a kérés `f=-50`; a firmware ilyenkor **állandó** impulzust ad; `DUTY maxstep=16`; sok `STOPALL ble` | Állandó jel mellett mozgó/áramot húzó szervó: vagy folyamatos forgású (360°-os) szervó, vagy a pozíciós szervó a mechanikának feszül, vagy hibás a visszacsatoló potméter |
 | 3 | A kanál nagyon lassan és darabosan mozog | 2. panelnapló: `LIMIT bucket max est=140.0`; a fizikai út kb. a becsült szög fele | Nyitott; az app jelenlegi sebességkorlátja 30°/s (`JOG_CAP_PERCENT=50`) |
-| 4 | Külső labortáp a DC-DC kimenetére (6 V, csak közös GND, az ESP nem futott): a szervók „maguktól” jártak, nem álltak meg | A naplóban nincs nyoma (akkor még csak a mozgásos munkamenet mentődött; azóta van `LOG resets`) | A szervójel a GPIO20 (U0RXD) és GPIO21 (U0TXD) lábon van. Amíg a program nem fogja őket (ESP táp nélkül, indulás, újraindulás), lebegnek vagy HIGH-ok, és indításkor a ROM-bootloader szövege is kimegy a TX-en. A szervó ezt zajként/hosszú impulzusként értelmezi |
+| 4 | Külső labortáp a DC-DC kimenetére (6 V, az ESP is a labortápról kapott tápot): a szervók „maguktól” jártak, nem álltak meg | A naplóban nincs nyoma (akkor még csak a mozgásos munkamenet mentődött; azóta van `LOG resets`) | A szervójel a GPIO20 (U0RXD) és GPIO21 (U0TXD) lábon van. Amíg a program nem fogja őket (ESP táp nélkül, indulás, újraindulás), lebegnek vagy HIGH-ok, és indításkor a ROM-bootloader szövege is kimegy a TX-en. A szervó ezt zajként/hosszú impulzusként értelmezi |
 
-**Teendő:** 10 kΩ lehúzó ellenállás mindkét szervó jelvezetéke és a GND közé (a program indulása után
-a firmware úgyis LOW-ra húzza a lábat). Ezután próba panelon: `servo fork 90` (1500 µs) — ha a villa
+**Megtett lépés (2026-12-07):** a szervójelek átkerültek a GPIO1 (kanál) és GPIO0 (villa) lábra, a
+DRV8833 hibabemenete a GPIO20-ra; így indításkor nem érik őket UART-jelek. Ezután próba panelon: `servo fork 90` (1500 µs) — ha a villa
 erre is folyamatosan forog, a szervó 360°-os vagy hibás. Minden próba után `log prev`, és a `LOG resets`
 sorból látszik, volt-e közben újraindulás (`BROWNOUT`, `panic`, `*_wdt`).
 
@@ -644,12 +644,12 @@ eseményeiben látszanak; a `status` az aktív vagy az utolsó impulzusról ad a
 | `stage=start`, `stage=target`; `mode`, `pin`, `cmd`, `reg`, `expected`, `freq`, `expected_freq`, `pad`, `idle_pad`, `sample_ms` | Vezérlési mód (`pwm`/`level`), aktív GPIO, kért duty, visszaolvasott és várt regiszterérték/frekvencia, a két iránylábon mért pad-szint, mintavételi idő. A célérték mintája legalább 1 ms-mal annak kiadása után, a leállási határidő előtt készül; a firmware nem várakozik miatta. |
 | `stage=status` | Futás közbeni aktuális regiszter- és pad-minta. A 100%-os `cmd=255` helyes FULL ON visszaolvasása `reg=256`; nulla duty mellett a `freq=0` normális. `level` módban `reg=0` és `freq=0` a helyes érték, mert nincs LEDC a képben. |
 | `stage=stop`, `stage=last_pulse`; `dir`, `elapsed_ms`, `cmd`, `target`, `target_sampled`, `sample`, `reg`, `freq`, `pad`, `idle_pad`, `sample_ms`, `zero`, `detach` | Az utolsó futás összegzése, a futás közben eltárolt `start` vagy `target` mintával. A `target_sampled=1` a minta meglétét jelenti, nem sikeres fizikai meghajtást. A `zero`/`detach` a leállítási API-műveletek eredménye; a sor kiírása ezek után történik, a regiszterminta nem leállítás utáni mérés. |
-| `FAULT GPIO1 level`, `event`, `observed`, `at_ms`, `stop` | Mintavett LOW/HIGH szint; `INITIAL`, `ASSERTED`, `CLEARED` vagy a megszakításban észlelt, olvasáskor már HIGH `SHORT_PULSE`; megfigyelt hibaesemények száma, az utolsó ilyen esemény feldolgozási ideje és a kimenetleállítás eredménye. Az ISR-élek összeolvadhatnak: ez nem teljes fizikai élszámláló, és nincs impulzushossz-mérés. |
+| `FAULT GPIO20 level`, `event`, `observed`, `at_ms`, `stop` | Mintavett LOW/HIGH szint; `INITIAL`, `ASSERTED`, `CLEARED` vagy a megszakításban észlelt, olvasáskor már HIGH `SHORT_PULSE`; megfigyelt hibaesemények száma, az utolsó ilyen esemény feldolgozási ideje és a kimenetleállítás eredménye. Az ISR-élek összeolvadhatnak: ez nem teljes fizikai élszámláló, és nincs impulzushossz-mérés. |
 
-A DRV8833 GPIO1 hibabemenet LOW szintje hibajelzés. A HIGH / `fault=clear` kizárólag
+A DRV8833 GPIO20 hibabemenet LOW szintje hibajelzés. A HIGH / `fault=clear` kizárólag
 a mintavett bemenet állapotát jelenti: nem bizonyítja a driver tápellátását,
 engedélyezését vagy a motor mozgását. A felhúzott, de a driverhez ténylegesen nem
-bekötött GPIO1 szintén HIGH lehet; a robotról leválasztott ESP tesztje nem
+bekötött GPIO20 szintén HIGH lehet; a robotról leválasztott ESP tesztje nem
 driverhardver-teszt. A TB6612-ről nincs az ESP-re kötött hibavisszajelzés;
 a közös `fault=clear` nem külön TB6612-állapot.
 
@@ -659,7 +659,7 @@ szakasza alapján, álló kimenetek mellett ellenőrizhető:
 | Driver | Bekötés / engedélyezés |
 |---|---|
 | TB6612, bal és jobb hajtás | A projektben VCC: 3,3 V; VM: a boost 5 V-os sínje; STBY, PWMA és PWMB fixen 3,3 V. Az engedélyezési feltételeket a [Toshiba adatlap](https://toshiba.semicon-storage.com/info/datasheet_en_20141001.pdf?did=10660) írja le. |
-| DRV8833, kar | A projektmodul VCC-je: 5 V; EEP/nSLEEP engedélyezve a zárt J1 jumperrel vagy a dokumentált 3,3 V-os bekötéssel. Az engedélyezést és az nFAULT jelzését a [TI adatlap](https://www.ti.com/lit/ds/symlink/drv8833.pdf) írja le. GPIO1 csak tényleges ULT/nFAULT-összekötés és közös GND mellett értelmezhető driverjelként. |
+| DRV8833, kar | A projektmodul VCC-je: 5 V; EEP/nSLEEP engedélyezve a zárt J1 jumperrel vagy a dokumentált 3,3 V-os bekötéssel. Az engedélyezést és az nFAULT jelzését a [TI adatlap](https://www.ti.com/lit/ds/symlink/drv8833.pdf) írja le. GPIO20 csak tényleges ULT/nFAULT-összekötés és közös GND mellett értelmezhető driverjelként. |
 | Közös referencia | ESP, boost és mindkét driver GND-je közös. A logikai és motortáp meglétét a driver saját csatlakozóin ellenőrizd. |
 
 A már használt, **kézzel indított** rövid motorpróba alatt a vezeték nélküli naplót
@@ -787,11 +787,11 @@ level left forward 5000
 - Ha a bal lánctalp megy, de a kar nem, akkor a hiba **biztosan a DRV8833 ágban** van:
   táp, EEP, kimeneti keresztkötés vagy a motor. A GPIO4/GPIO3 és a firmware kizárva.
 
-A `fault=clear` / `FAULT GPIO1 level=HIGH` továbbra **nem bizonyíték**: a naplóban
-egyetlen fault esemény sincs (`observed=0`), de a GPIO1 a belső felhúzástól is HIGH,
+A `fault=clear` / `FAULT GPIO20 level=HIGH` továbbra **nem bizonyíték**: a naplóban
+egyetlen fault esemény sincs (`observed=0`), de a GPIO20 a belső felhúzástól is HIGH,
 ha az ULT láb nincs bekötve. A 4. pont rövidzárja épp túláramot és `nFAULT` LOW-t
 okozna – bekötött ULT nélkül ez láthatatlan marad. A hibakeresés idejére érdemes az
-ULT lábat tényleg a GPIO1-re kötni, közös GND-vel.
+ULT lábat tényleg a GPIO20-ra kötni, közös GND-vel.
 
 Első fizikai próba:
 

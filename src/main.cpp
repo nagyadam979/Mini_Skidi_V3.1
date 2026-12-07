@@ -1035,7 +1035,7 @@ void printPinMap() {
                  smoke::PIN_ARM_FAULT);
   Console.printf("  bucket servo: GPIO%u; fork servo: GPIO%u (signal off at boot)\n",
                  smoke::PIN_BUCKET_SERVO, smoke::PIN_FORK_SERVO);
-  Console.println("  LED and GPIO0 are not initialized");
+  Console.println("  LED is not initialized");
 }
 
 void printHelp() {

@@ -34,7 +34,7 @@ inline void digitalWrite(uint8_t pin, int value) {
   if (!pinAttached[pin]) pinDuty[pin] = value;
   electricalEvents.push_back("gpio");
 }
-inline int digitalRead(uint8_t pin) { assert(pin == 1); return faultPinValue; }
+inline int digitalRead(uint8_t pin) { assert(pin == 20); return faultPinValue; }  // smoke::PIN_ARM_FAULT.
 // -1: derive the pad level from what the stub drivers put on the pin.
 inline int padLevelOverride = -1;
 using gpio_num_t = int;
