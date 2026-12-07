@@ -733,11 +733,11 @@ test("page wiring: Gyári határok needs two presses within four seconds", async
   assert.equal(app.text("cal-reset"), "Gyári határok");
 });
 
-test("page wiring: full deflection is 50 %, the calibration cap is 20 % and the buttons wait for a held joystick", async () => {
+test("page wiring: full deflection is 100 %, the calibration cap is 20 % and the buttons wait for a held joystick", async () => {
   const app = await loadApp();
   await app.connect();
   await app.hold("bucket", 1);
-  assert.equal(app.text("bucket-value"), "+50 %");
+  assert.equal(app.text("bucket-value"), "+100 %");
   assert.equal(app.text("fork-value"), "0 %");
   await app.release("bucket");
   await app.select("bucket");
@@ -757,7 +757,7 @@ test("page wiring: full deflection is 50 %, the calibration cap is 20 % and the 
   await app.select(""); // back to normal
   assert.equal(app.el("cal-note").hidden, true);
   await app.hold("fork", 1);
-  assert.equal(app.text("fork-value"), "+50 %");
+  assert.equal(app.text("fork-value"), "+100 %");
   await app.release("fork");
 });
 
@@ -780,16 +780,16 @@ test("page wiring: the knob position is the amplitude and the percent is linear 
   await app.drag("bucket", 0.081); // just outside the deadzone: the 8 % floor
   assert.equal(app.text("bucket-value"), "+8 %");
   await app.drag("bucket", 0.54);
-  assert.equal(app.text("bucket-value"), "+29 %");
+  assert.equal(app.text("bucket-value"), "+54 %");
   assert.equal(app.knob("bucket"), "translateY(-40.5px)");
   await app.drag("bucket", -0.54);
-  assert.equal(app.text("bucket-value"), "-29 %");
+  assert.equal(app.text("bucket-value"), "-54 %");
   assert.equal(app.knob("bucket"), "translateY(40.5px)");
   await app.drag("bucket", 3); // dragging past the end is clamped
-  assert.equal(app.text("bucket-value"), "+50 %");
+  assert.equal(app.text("bucket-value"), "+100 %");
   assert.equal(app.knob("bucket"), "translateY(-75.0px)");
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 50 0");
+  assert.equal(app.jogWrites().at(-1), "servojog 100 0");
   await app.release("bucket");
   assert.equal(app.knob("bucket"), "translateY(0.0px)");
   assert.equal(app.text("bucket-value"), "0 %");
@@ -800,32 +800,32 @@ test("page wiring: two simultaneous pointers drive both servos, releasing one ke
   const app = await loadApp();
   await app.connect();
   app.writes.length = 0;
-  await app.hold("bucket", 1); // 50
-  await app.hold("fork", -0.54); // -29
-  assert.equal(app.text("bucket-value"), "+50 %");
-  assert.equal(app.text("fork-value"), "-29 %");
+  await app.hold("bucket", 1); // 100
+  await app.hold("fork", -0.54); // -54
+  assert.equal(app.text("bucket-value"), "+100 %");
+  assert.equal(app.text("fork-value"), "-54 %");
   await wait(10);
-  assert.deepEqual(app.jogWrites(), ["servojog 50 0"]); // the second write is paced by the single-in-flight sender
+  assert.deepEqual(app.jogWrites(), ["servojog 100 0"]); // the second write is paced by the single-in-flight sender
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 50 -29");
+  assert.equal(app.jogWrites().at(-1), "servojog 100 -54");
   // Moving the first one does not disturb the second one.
   await app.drag("bucket", 0.54);
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 29 -29");
-  assert.equal(app.text("fork-value"), "-29 %");
+  assert.equal(app.jogWrites().at(-1), "servojog 54 -54");
+  assert.equal(app.text("fork-value"), "-54 %");
   // Releasing the bucket keeps the fork value.
   await app.release("bucket");
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 0 -29");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 -54");
   assert.equal(app.text("bucket-value"), "0 %");
-  assert.equal(app.text("fork-value"), "-29 %");
+  assert.equal(app.text("fork-value"), "-54 %");
   assert.ok(!app.jogWrites().includes("servojog 0 0"));
   // A stale pointer id on the released track does nothing; the fork still moves.
   await app.drag("bucket", 1, 1);
   assert.equal(app.text("bucket-value"), "0 %");
   await app.drag("fork", 1);
   await wait(120);
-  assert.equal(app.jogWrites().at(-1), "servojog 0 50");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 100");
   // Releasing the last one sends exactly one zero, then nothing.
   await app.release("fork");
   await wait(250);
@@ -841,13 +841,13 @@ test("page wiring: each joystick only follows its own pointer", async () => {
   // Events of the other finger's id on a track are ignored.
   await app.drag("bucket", 1, 8);
   await app.drag("fork", 1, 7);
-  assert.equal(app.text("bucket-value"), "+29 %");
-  assert.equal(app.text("fork-value"), "-29 %");
+  assert.equal(app.text("bucket-value"), "+54 %");
+  assert.equal(app.text("fork-value"), "-54 %");
   await app.release("bucket", 8); // wrong id: nothing is released
-  assert.equal(app.text("bucket-value"), "+29 %");
+  assert.equal(app.text("bucket-value"), "+54 %");
   await app.release("bucket", 7);
   assert.equal(app.text("bucket-value"), "0 %");
-  assert.equal(app.text("fork-value"), "-29 %");
+  assert.equal(app.text("fork-value"), "-54 %");
   await app.release("fork", 8);
 });
 
@@ -882,9 +882,9 @@ test("page wiring: pointercancel and lost capture release only their own joystic
     await wait(10);
     await app.release("bucket", 1, name);
     await wait(120);
-    assert.equal(app.jogWrites().at(-1), "servojog 0 50", name); // the other one stays
+    assert.equal(app.jogWrites().at(-1), "servojog 0 100", name); // the other one stays
     assert.equal(app.text("bucket-value"), "0 %", name);
-    assert.equal(app.text("fork-value"), "+50 %", name);
+    assert.equal(app.text("fork-value"), "+100 %", name);
     await app.release("fork", 2, name);
     await wait(120);
     assert.equal(app.jogWrites().at(-1), "servojog 0 0", name);
@@ -949,7 +949,7 @@ test("page wiring: selecting a servo for calibration while a joystick is held re
   const app = await loadApp();
   await app.connect();
   await app.hold("fork", 1);
-  assert.equal(app.text("fork-value"), "+50 %");
+  assert.equal(app.text("fork-value"), "+100 %");
   await app.select("fork");
   assert.equal(app.text("fork-value"), "+20 %");
   await wait(120);
@@ -1041,7 +1041,7 @@ test("page wiring: a joystick held still (no pointermove) keeps sending servojog
     await app.el("cal-min").fire("click");
     await app.el("bucket-track").fire("pointerdown", { pointerId: 9, pointerType: "touch", clientX: 36, clientY: 25 }); // a second finger on the held track
     assert.equal(app.el("bucket-track").dataset.held, "true");
-    assert.equal(app.text("bucket-value"), "+50 %");
+    assert.equal(app.text("bucket-value"), "+100 %");
     await second("2 s");
     await app.hold("fork", -1); // the other stick joins; the first one keeps going
     await second("3 s");
@@ -1049,8 +1049,8 @@ test("page wiring: a joystick held still (no pointermove) keeps sending servojog
     await second("4 s");
     await second("5 s");
     assert.equal(app.el("bucket-track").dataset.held, "true");
-    assert.equal(app.text("bucket-value"), "+50 %");
-    assert.equal(app.jogWrites().at(-1), "servojog 50 0");
+    assert.equal(app.text("bucket-value"), "+100 %");
+    assert.equal(app.jogWrites().at(-1), "servojog 100 0");
     assert.ok(!app.writes.includes("status") && !app.writes.includes("stop all"));
     assert.equal(app.jogWrites().filter((command) => command.endsWith(" 0") && command.startsWith("servojog 0")).length, 0);
     await app.el("bucket-track").fire("pointerup", { pointerId: 1 });

@@ -33,7 +33,7 @@ const calButtons = [calMin, calMax, calReset];
 // The speed is set only by how far a knob is pulled. Percent of the firmware's
 // 60 deg/s maximum: full deflection is 50 % (30 deg/s), just outside the deadzone
 // 8 %. While a servo is selected for calibration full deflection is 20 % (12 deg/s).
-const JOG_CAP_PERCENT = 50;
+const JOG_CAP_PERCENT = 100;
 const JOG_FLOOR_PERCENT = 8;
 const CAL_CAP_PERCENT = 20;
 const resetArmMs = 4000;
