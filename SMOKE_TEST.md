@@ -538,7 +538,8 @@ status
 hotspot off
 ```
 
-A webappban ugyanez a **Diagnosztika → Firmware válaszai** résznél érhető el.
+A webappban a **Diagnosztika** lenyitása után közvetlenül a **Szerviz-Wi-Fi bekapcsolása**
+és **Szerviz-Wi-Fi kikapcsolása** gombbal érhető el ugyanez.
 A `Hotspot requested: on` csak a kérés elfogadása; a `Hotspot ready:` sor és a
 `status` `hotspot=ready, ... OTA=ready` értéke jelzi a szolgáltatások indulását.
 A telefon vagy laptop WiFi-beállításaiban csatlakozz a **Mini-Skidi-Service**

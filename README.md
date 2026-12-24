@@ -29,8 +29,9 @@ cp secrets.ini.example secrets.ini                   # OTA-feltöltés jelszava 
 
 `include/secrets.hpp` nélkül a BLE és az USB-konzol működéséhez elegendőek az alapbeállítások.
 A hotspothoz állítsd be a `MINI_SKIDI_SERVICE_AP_PASSWORD` értékét (8–63 karakter);
-hiányzó jelszóval a hotspot nem indul el. A webappban a **Diagnosztika → Firmware
-válaszai** résznél kapcsolható be és ki. Csatlakozás után az ESP címe `192.168.4.1`.
+hiányzó jelszóval a hotspot nem indul el. A webappban a **Diagnosztika** lenyitásakor
+közvetlenül elérhető a **Szerviz-Wi-Fi bekapcsolása** és **Szerviz-Wi-Fi kikapcsolása**
+gomb. Csatlakozás után az ESP címe `192.168.4.1`.
 
 ## Androidos BLE-webapp
 
