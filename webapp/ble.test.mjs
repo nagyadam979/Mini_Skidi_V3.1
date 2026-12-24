@@ -1061,6 +1061,13 @@ test("page wiring runs servo and drive jogs together and sends each sender's rel
 
 
 test("hotspot controls require readiness and wait for firmware outcome, not GATT or request acknowledgment", async () => {
+  const versions = html.match(/<details[^>]*aria-labelledby="versions"[^>]*>([^]*?)<\/details>/)?.[1];
+  assert.match(versions, /Verziófigyelő/);
+  assert.match(versions, /id="hotspot-on"/);
+  assert.match(versions, /id="hotspot-off"/);
+  const diagnostics = html.match(/<details[^>]*aria-labelledby="diagnosis"[^>]*>([^]*?)<\/details>/)?.[1];
+  assert.match(diagnostics, /id="status"/);
+  assert.doesNotMatch(diagnostics, /hotspot-/);
   const app = await loadApp();
   assert.equal(app.el("hotspot-on").disabled, true);
   await app.press("hotspot-on");
