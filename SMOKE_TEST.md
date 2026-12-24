@@ -124,7 +124,7 @@ A három előjeles százalék (−100…100) a bal lánctalpat, a jobb lánctalp
 vezérli; a firmware 300 ms frissítés nélkül mindhármat leállítja. A PWA-ban a
 kétdimenziós hajtásjoystick arcade keverést használ, a külön függőleges karjoystick
 pedig a kart mozgatja. A hajtás teljesítménye a 8%-os holtsáv fölött lineárisan
-nő 20–100% duty között, 1%-os felbontással; a megállás és a 20%-os indulóminimum
+nő 35–100% duty között, 1%-os felbontással; a megállás és a 35%-os indulóminimum
 között továbbra is ugrás van. A négy főirány körüli ±10°-os sáv kitérésnagyságtól
 független: előre/hátra azonos, jobbra/balra ellentétes, azonos nagyságú parancsot
 kap a két lánctalp. Ezekben a sávokban a teljesítményt a középtől mért távolság adja,
@@ -140,7 +140,10 @@ egyszerre csak egy GATT-írást enged; a STOP megvárja a folyamatban lévő ír
 várakozókat, és `stop all`-t küld. Az előre/hátra tengely szoftveresen fordított
 (`DRIVE_FORWARD_INVERTED = true` a `webapp/dist/ble.mjs`-ben), mert a bekötés miatt a
 joystick előre hátrafelé vitte a robotot.
-Ha a kanyar tükrözve működne, az bekötési (bal/jobb) kérdés, nem a tengely előjele.
+A fizikailag tükrözött jobbra/balra fordulást a webapp külön korrigálja
+(`DRIVE_TURN_INVERTED = true` ugyanebben a fájlban): a vízszintes tengely előjele
+a keverés előtt megfordul, így a kanyar és a helyben fordulás egyaránt korrigált.
+A joystick képernyőn követett iránya és az előre/hátra tengely ettől nem változik.
 
 **Elrendezés.** Bal szélen a hajtásjoystick, közvetlenül mellette a kar függőleges
 joystickja, jobb szélen a kanál és a villa. Fent a kapcsolódás és az állapot, a két

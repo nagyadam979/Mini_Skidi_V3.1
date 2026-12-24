@@ -3,10 +3,11 @@ const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const txId = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 const encoder = new TextEncoder();
-export const MOTOR_DUTY_FLOOR_PERCENT = 20;
+export const MOTOR_DUTY_FLOOR_PERCENT = 35;
 export const MOTOR_DEADZONE = 0.08;
 export const DRIVE_CARDINAL_HALF_ANGLE_DEGREES = 10;
 export const DRIVE_FORWARD_INVERTED = true;
+export const DRIVE_TURN_INVERTED = true;
 
 export function isAuthenticatedStatus(line) {
   return /^STATUS fault=(clear|ACTIVE), BLE=authenticated,/.test(line);
@@ -27,7 +28,8 @@ export function motorLevel(position, { floorPercent = MOTOR_DUTY_FLOOR_PERCENT, 
 
 export function driveMix(x, y) {
   const axis = (value) => Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
-  const turn = axis(x), forward = axis(DRIVE_FORWARD_INVERTED ? -y : y);
+  // Correct the robot's mirrored steering without reversing the on-screen stick.
+  const turn = axis(x) * (DRIVE_TURN_INVERTED ? -1 : 1), forward = axis(DRIVE_FORWARD_INVERTED ? -y : y);
   const angle = Math.atan2(Math.abs(turn), Math.abs(forward));
   const halfAngle = DRIVE_CARDINAL_HALF_ANGLE_DEGREES * Math.PI / 180;
   const magnitude = motorLevel(Math.hypot(turn, forward));

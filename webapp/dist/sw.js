@@ -1,4 +1,4 @@
-const cacheName = "mini-skidi-shell-19";
+const cacheName = "mini-skidi-shell-20";
 const scope = self.registration.scope;
 const index = new URL("index.html", scope).href;
 const urls = new Set([
