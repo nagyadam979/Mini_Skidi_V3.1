@@ -601,6 +601,7 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
   const settle = () => wait(25);
   const app = {
     writes, state, clock, document,
+    async receive(...lines) { emit(lines); await settle(); },
     fireWindow(name) { for (const callback of windowListeners[name] ?? []) callback({}); },
     fireDocument(name) { for (const callback of documentListeners[name] ?? []) callback({}); },
     orient(matches) {
@@ -1056,4 +1057,56 @@ test("page wiring runs servo and drive jogs together and sends each sender's rel
   await app.release("bucket");
   await wait(30);
   assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+});
+
+
+test("hotspot controls require readiness and wait for firmware outcome, not GATT or request acknowledgment", async () => {
+  const app = await loadApp();
+  assert.equal(app.el("hotspot-on").disabled, true);
+  await app.press("hotspot-on");
+  assert.deepEqual(app.writes, []);
+  await app.connect(); app.writes.length = 0;
+  await app.press("hotspot-on");
+  assert.deepEqual(app.writes, ["hotspot on"]);
+  assert.equal(app.el("hotspot-off").disabled, true);
+  assert.match(app.text("feedback"), /várakozás/);
+  await app.receive("Hotspot requested: on");
+  assert.equal(app.el("hotspot-off").disabled, true);
+  await app.hold("bucket", 1);
+  assert.equal(app.el("bucket-track").dataset.held, "false");
+  await app.receive("Hotspot ready: SSID=Mini-Skidi-Service, IP=192.168.4.1");
+  assert.equal(app.el("hotspot-off").disabled, false);
+  assert.match(app.text("feedback"), /elindult/);
+  await app.press("hotspot-off");
+  await app.receive("Hotspot ready: SSID=Mini-Skidi-Service, IP=192.168.4.1");
+  assert.equal(app.el("hotspot-on").disabled, true); // stale opposite-direction success
+  await app.receive("Hotspot off: WiFi stopped");
+  assert.match(app.text("feedback"), /kikapcsolását/);
+  assert.equal(app.el("hotspot-on").disabled, false);
+});
+
+test("hotspot controls reject motion overlap and recover from rejection, startup failure and missing reply", async () => {
+  const app = await loadApp(); await app.connect(); app.writes.length = 0;
+  await app.holdDrive(0, 1);
+  assert.equal(app.el("hotspot-on").disabled, true);
+  await app.press("hotspot-on");
+  assert.ok(!app.writes.includes("hotspot on"));
+  await app.releaseDrive();
+  assert.equal(app.el("hotspot-on").disabled, false);
+  await app.hold("bucket", 1);
+  assert.equal(app.el("hotspot-on").disabled, true);
+  await app.release("bucket");
+  assert.equal(app.el("hotspot-on").disabled, false);
+  for (const error of ["Command rejected: unknown command", "ERROR Hotspot start failed; retrying"]) {
+    await app.press("hotspot-on");
+    await app.receive(error);
+    assert.match(app.text("feedback"), /nem sikerült/);
+    assert.equal(app.el("hotspot-on").disabled, false);
+  }
+  await app.press("hotspot-on");
+  app.clock.advance(3500);
+  assert.match(app.text("feedback"), /Nem érkezett/);
+  assert.equal(app.el("hotspot-off").disabled, false);
+  await app.press("disconnect");
+  assert.equal(app.el("hotspot-on").disabled, true);
 });

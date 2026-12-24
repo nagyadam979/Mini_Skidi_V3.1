@@ -2,6 +2,7 @@ import { BleConsole, DriveJogSender, JogSender, driveMix, isAuthenticatedStatus,
 
 const byId = (id) => document.getElementById(id);
 const connectButton = byId("connect"), disconnectButton = byId("disconnect"), statusButton = byId("status"), stopButton = byId("stop");
+const hotspotOnButton = byId("hotspot-on"), hotspotOffButton = byId("hotspot-off");
 const connection = byId("connection"), feedback = byId("feedback"), log = byId("log");
 const servoForms = [...document.querySelectorAll("form[data-servo]")];
 const servos = ["bucket", "fork"];
@@ -26,6 +27,7 @@ function render() {
   disconnectButton.disabled = phase !== "ready";
   stopButton.disabled = phase !== "ready" || pending?.kind === "stop";
   statusButton.disabled = phase !== "ready" || Boolean(pending) || motionBusy();
+  hotspotOnButton.disabled = hotspotOffButton.disabled = statusButton.disabled;
   for (const group of motionGroups) group.disabled = phase !== "ready" || Boolean(pending);
   const servoDisabled = phase !== "ready" || Boolean(pending);
   for (const name of servos) servoSticks[name].track.setAttribute("aria-disabled", String(servoDisabled));
@@ -106,6 +108,16 @@ function receiveLine(line) {
   lines.push(line); if (lines.length > 60) lines.shift(); log.textContent = lines.join("\n");
   receiveServoLine(line);
   if (pending?.kind === "status" && isAuthenticatedStatus(line)) { clearPending(); render(); setFeedback("Az ESP állapotválasza megérkezett."); }
+  else if (pending?.kind === "hotspot") {
+    const ready = pending.command === "hotspot on" && line.startsWith("Hotspot ready:");
+    const off = pending.command === "hotspot off" && line.startsWith("Hotspot off:");
+    const failed = line.startsWith("Command rejected:") || line.startsWith("ERROR ");
+    if (ready || off || failed) {
+      clearPending(); render();
+      setFeedback(ready ? "A szerviz-hotspot elindult: Mini-Skidi-Service · 192.168.4.1. Internetet nem biztosít." :
+        off ? "Az ESP visszaigazolta a hotspot kikapcsolását." : "A hotspot kérése nem sikerült. A részlet a firmware válaszai között látható; az állapot újra lekérhető.");
+    }
+  }
   else if (pending?.kind === "stop" && line.startsWith("STOP all ")) {
     clearPending(); render(); setFeedback(line === "STOP all acknowledged" ? "Az ESP visszaigazolta a leállítást." : "Az ESP leállítási hibát jelez. Válaszd le a motortápot.");
   } else if (pending?.kind === "motion" && (line.startsWith("Command rejected:") || line.startsWith("ERROR ") || line.startsWith("STOP ") || line.startsWith("SERVO "))) {
@@ -121,8 +133,8 @@ connectButton.addEventListener("click", async () => {
     await attempt.connect(navigator.bluetooth); if (session !== attempt) return;
     const status = await attempt.authenticate(); if (session !== attempt) return;
     angles = { bucket: undefined, fork: undefined };
-    servoJog = new JogSender(attempt, { onSettled: requestAngles });
-    driveJog = new DriveJogSender(attempt);
+    servoJog = new JogSender(attempt, { onSettled: () => { render(); requestAngles(); } });
+    driveJog = new DriveJogSender(attempt, { onSettled: render });
     phase = "ready"; render(); setFeedback("Az ESP állapotválasza megérkezett."); requestAngles();
   } catch (error) {
     if (session !== attempt) return;
@@ -133,8 +145,8 @@ disconnectButton.addEventListener("click", () => disconnected("A Bluetooth-kapcs
 window.addEventListener("pagehide", () => { releaseAll(); if (session) disconnected("A Bluetooth-kapcsolat le lett választva."); });
 async function send(command, kind) {
   if (phase !== "ready" || pending || (kind !== "stop" && motionBusy())) return;
-  const active = session, operation = { kind }; pending = operation;
-  setFeedback({ status: "Állapot lekérve, várakozás az ESP válaszára…", motion: "Próbamozgás kérése…", stop: "STOP kérése…" }[kind]);
+  const active = session, operation = { kind, command }; pending = operation;
+  setFeedback({ status: "Állapot lekérve, várakozás az ESP válaszára…", motion: "Próbamozgás kérése…", stop: "STOP kérése…", hotspot: "Hotspotváltás kérése, várakozás az ESP visszaigazolására…" }[kind]);
   if (kind === "stop") releaseAll({ sendZeros: false });
   render();
   operation.timer = setTimeout(() => {
@@ -219,6 +231,8 @@ window.visualViewport?.addEventListener("resize", renderSticks);
 portrait.addEventListener("change", () => { releaseAll(); render(); });
 statusButton.addEventListener("click", () => send("status", "status"));
 stopButton.addEventListener("click", () => send("stop all", "stop"));
+hotspotOnButton.addEventListener("click", () => send("hotspot on", "hotspot"));
+hotspotOffButton.addEventListener("click", () => send("hotspot off", "hotspot"));
 for (const form of servoForms) form.addEventListener("submit", (event) => {
   event.preventDefault(); if (!form.reportValidity()) return;
   const input = form.elements.namedItem("angle"); send(servoCommand(form.dataset.servo, input.valueAsNumber), "motion");
