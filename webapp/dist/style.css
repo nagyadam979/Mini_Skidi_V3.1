@@ -195,9 +195,15 @@ pre {
   height: auto;
   aspect-ratio: 1;
   border-radius: 50%;
+  /* Four ±10° sectors match DRIVE_CARDINAL_HALF_ANGLE_DEGREES in ble.mjs. */
   background: radial-gradient(circle, transparent 0 25%, var(--border) 26% 27%, transparent 28%),
     linear-gradient(var(--border), var(--border)) center / 100% 2px no-repeat,
-    linear-gradient(90deg, var(--border), var(--border)) center / 2px 100% no-repeat, #161816;
+    linear-gradient(90deg, var(--border), var(--border)) center / 2px 100% no-repeat,
+    repeating-conic-gradient(from -10deg,
+      rgba(242, 191, 87, .28) 0deg .5deg,
+      rgba(242, 191, 87, .10) .5deg 19.5deg,
+      rgba(242, 191, 87, .28) 19.5deg 20deg,
+      transparent 20deg 90deg), #161816;
 }
 .knob {
   position: absolute;

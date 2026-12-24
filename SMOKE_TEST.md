@@ -123,10 +123,15 @@ drivejog <left%> <right%> <arm%>
 A három előjeles százalék (−100…100) a bal lánctalpat, a jobb lánctalpat és a kart
 vezérli; a firmware 300 ms frissítés nélkül mindhármat leállítja. A PWA-ban a
 kétdimenziós hajtásjoystick arcade keverést használ, a külön függőleges karjoystick
-pedig a kart mozgatja. Öt fokozat van 40–100% duty között, középhelyzeti holtjátékkal.
-Csak közel teljes oldalirányú kitérésnél (|x| ≥ 0,95), kis előre/hátra kitéréssel
-(|y| ≤ 0,45) fordul helyben; egyébként az ellenkező irányba hajtó belső lánctalp
-megáll, így haladás közben nincs ellenkező irányú lánctalp.
+pedig a kart mozgatja. A hajtás teljesítménye a 8%-os holtsáv fölött lineárisan
+nő 35–100% duty között, 1%-os felbontással; a megállás és a 35%-os indulóminimum
+között továbbra is ugrás van. A négy főirány körüli ±10°-os sáv kitérésnagyságtól
+független: előre/hátra azonos, jobbra/balra ellentétes, azonos nagyságú parancsot
+kap a két lánctalp. Ezekben a sávokban a teljesítményt a középtől mért távolság adja,
+legfeljebb 100%-ig. A sávokon kívül az eredeti arcade keverés és motoronkénti
+holtsáv érvényes; az ellenkező irányba hajtó belső lánctalp megáll. A szektorhatáron
+emiatt továbbra is lehet teljesítményugrás, különösen a helyben fordulásból kilépve.
+A kar saját, 40%-os indulóminimuma és a szervók beállításai változatlanok.
 Tartsd a joystickot: az app körülbelül 100 ms-onként frissít, elengedéskor egyszer
 nullát küld. A szervó- és motorjoystickek **egyszerre is használhatók** (2026-12-07 óta a
 firmware sem tiltja; LEDC-keret: legfeljebb 3 motor- + 2 szervócsatorna a 6-ból, 2 időzítő).
@@ -134,8 +139,11 @@ A két parancsfolyam egy közös, sorba állított BLE-írási soron megy, mert 
 egyszerre csak egy GATT-írást enged; a STOP megvárja a folyamatban lévő írást, eldobja a
 várakozókat, és `stop all`-t küld. Az előre/hátra tengely szoftveresen fordított
 (`DRIVE_FORWARD_INVERTED = true` a `webapp/dist/ble.mjs`-ben), mert a bekötés miatt a
-joystick előre hátrafelé vitte a robotot; a kanyar és a helyben fordulás szabálya változatlan.
-Ha a kanyar tükrözve működne, az bekötési (bal/jobb) kérdés, nem a tengely előjele.
+joystick előre hátrafelé vitte a robotot.
+A fizikailag tükrözött jobbra/balra fordulást a webapp külön korrigálja
+(`DRIVE_TURN_INVERTED = true` ugyanebben a fájlban): a vízszintes tengely előjele
+a keverés előtt megfordul, így a kanyar és a helyben fordulás egyaránt korrigált.
+A joystick képernyőn követett iránya és az előre/hátra tengely ettől nem változik.
 
 **Elrendezés.** Bal szélen a hajtásjoystick, közvetlenül mellette a kar függőleges
 joystickja, jobb szélen a kanál és a villa. Fent a kapcsolódás és az állapot, a két
