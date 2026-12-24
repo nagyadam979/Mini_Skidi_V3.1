@@ -16,6 +16,37 @@ const portrait = window.matchMedia("(orientation: portrait)");
 let session, phase = "idle", pending, lines = [], servoJog, driveJog;
 let angleRequestBusy = false;
 let angles = { bucket: undefined, fork: undefined };
+let viewportBounds;
+
+function syncViewport() {
+  if (document.visibilityState === "hidden") return;
+  const layoutWidth = window.innerWidth, layoutHeight = window.innerHeight;
+  if (![layoutWidth, layoutHeight].every((value) => Number.isFinite(value) && value > 0)) return;
+  const viewport = window.visualViewport;
+  const zoomed = viewport && Number.isFinite(viewport.scale) && viewport.scale > 0 && viewport.scale !== 1;
+  // Pinch zoom must magnify/pan the existing layout, not shrink it to cancel zoom.
+  // A rotation while zoomed still needs the new layout viewport dimensions.
+  if (zoomed && viewportBounds?.layoutWidth === layoutWidth && viewportBounds?.layoutHeight === layoutHeight &&
+      viewportBounds?.portrait === portrait.matches) {
+    if (motionBusy()) { releaseAll(); render(); }
+    return;
+  }
+  const visible = !zoomed && viewport?.scale === 1 &&
+    [viewport.width, viewport.height].every((value) => Number.isFinite(value) && value > 0);
+  const width = visible ? Math.min(viewport.width, layoutWidth) : layoutWidth;
+  const height = visible ? Math.min(viewport.height, layoutHeight) : layoutHeight;
+  const offset = (value, limit) => Number.isFinite(value) ? Math.max(0, Math.min(value, limit)) : 0;
+  const left = visible ? offset(viewport.offsetLeft, layoutWidth - width) : 0;
+  const top = visible ? offset(viewport.offsetTop, layoutHeight - height) : 0;
+  const changed = viewportBounds && (viewportBounds.width !== width || viewportBounds.height !== height ||
+    viewportBounds.left !== left || viewportBounds.top !== top || viewportBounds.portrait !== portrait.matches);
+  viewportBounds = { width, height, left, top, layoutWidth, layoutHeight, portrait: portrait.matches };
+  for (const [name, value] of Object.entries({ width, height, left, top })) {
+    document.documentElement.style.setProperty(`--viewport-${name}`, `${value}px`);
+  }
+  if (changed && motionBusy()) { releaseAll(); render(); }
+  renderSticks();
+}
 
 function servoHeld() { return servos.some((name) => servoSticks[name].pointer !== undefined); }
 function motorHeld() { return drive.pointer !== undefined || arm.pointer !== undefined; }
@@ -224,11 +255,16 @@ function moveArm(event) {
   arm.position = stickDeflection(pointerOffset(arm.track, event).up, travel);
   updateDriveJog();
 }
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") releaseAll(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") releaseAll();
+  else syncViewport();
+});
 window.addEventListener("blur", releaseAll);
-window.addEventListener("resize", renderSticks);
-window.visualViewport?.addEventListener("resize", renderSticks);
-portrait.addEventListener("change", () => { releaseAll(); render(); });
+window.addEventListener("resize", syncViewport);
+window.addEventListener("pageshow", syncViewport);
+window.visualViewport?.addEventListener("resize", syncViewport);
+window.visualViewport?.addEventListener("scroll", syncViewport);
+portrait.addEventListener("change", () => { releaseAll(); render(); syncViewport(); });
 statusButton.addEventListener("click", () => send("status", "status"));
 stopButton.addEventListener("click", () => send("stop all", "stop"));
 hotspotOnButton.addEventListener("click", () => send("hotspot on", "hotspot"));
@@ -237,7 +273,7 @@ for (const form of servoForms) form.addEventListener("submit", (event) => {
   event.preventDefault(); if (!form.reportValidity()) return;
   const input = form.elements.namedItem("angle"); send(servoCommand(form.dataset.servo, input.valueAsNumber), "motion");
 });
-render(); renderSticks();
+render(); syncViewport(); renderSticks();
 if (!supported) setFeedback("A BLE-vezérléshez nyisd meg a HTTPS-oldalt Androidon, Chrome-ban.");
 if ("serviceWorker" in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);

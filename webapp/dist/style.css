@@ -10,6 +10,14 @@
   --amber: #f2bf57;
 }
 
+/* Resolve knob lengths at the controls container before the drive pad introduces
+   its own size container; all four knobs inherit the same base size. */
+@property --knob-size {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 32px;
+}
+
 * { box-sizing: border-box; }
 body { margin: 0; overflow: hidden; }
 main {
@@ -18,10 +26,11 @@ main {
   --edge-bottom: env(safe-area-inset-bottom);
   --edge-left: env(safe-area-inset-left);
   position: fixed;
-  inset: 0 auto auto 0;
-  width: 100dvw;
-  height: 100dvh;
+  inset: var(--viewport-top, 0px) auto auto var(--viewport-left, 0px);
+  width: var(--viewport-width, 100dvw);
+  height: var(--viewport-height, 100dvh);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   gap: .4rem;
   padding: max(.35rem, var(--edge-top)) max(.45rem, var(--edge-right))
@@ -37,9 +46,9 @@ main {
     --edge-right: env(safe-area-inset-bottom);
     --edge-bottom: env(safe-area-inset-left);
     --edge-left: env(safe-area-inset-top);
-    width: 100dvh;
-    height: 100dvw;
-    transform: translateX(100dvw) rotate(90deg);
+    width: var(--viewport-height, 100dvh);
+    height: var(--viewport-width, 100dvw);
+    transform: translateX(var(--viewport-width, 100dvw)) rotate(90deg);
     transform-origin: top left;
   }
 }
@@ -134,14 +143,15 @@ pre {
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 .control-layout {
+  min-width: 0;
   min-height: 0;
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: minmax(0, 1.3fr) clamp(6.5rem, 21%, 13rem) minmax(0, 1fr);
   gap: clamp(.35rem, 1.1cqw, .85rem);
   container: controls / size;
 }
 .motor-controls, .servo-controls {
-  --track-size: max(2.75rem, calc(100cqh - 4.2rem));
   --lever-width: clamp(2.5rem, min(22cqh, 9.5cqw), 8rem);
   --knob-size: clamp(1.65rem, min(13cqh, 7cqw), 3.5rem);
   --stick-gap: clamp(.35rem, 1.3cqw, 1rem);
@@ -154,14 +164,17 @@ pre {
 .sticks {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, var(--lever-width)));
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--stick-gap);
   height: 100%;
 }
-.motor-controls .sticks { grid-template-columns: minmax(0, var(--track-size)) minmax(0, var(--lever-width)); }
+.motor-controls { width: 100%; }
+.motor-controls .sticks { grid-template-columns: minmax(0, 1fr) minmax(0, var(--lever-width)); }
 .stick {
   display: grid;
-  grid-template-rows: 1.2rem minmax(0, 1fr) 1.9rem;
+  grid-template-rows: 1.2rem minmax(0, 1fr) auto;
   min-width: 0;
+  min-height: 0;
   justify-items: center;
   align-items: center;
   gap: .15rem;
@@ -190,9 +203,18 @@ pre {
   cursor: grab;
 }
 .track[aria-disabled="true"] { opacity: .53; cursor: default; }
-.track-2d {
+.drive-pad {
   width: 100%;
-  height: auto;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+.track-2d {
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
   aspect-ratio: 1;
   border-radius: 50%;
   /* Four ±10° sectors match DRIVE_CARDINAL_HALF_ANGLE_DEGREES in ble.mjs. */
@@ -206,18 +228,22 @@ pre {
       transparent 20deg 90deg), #161816;
 }
 .knob {
+  --fitted-knob-size: var(--knob-size);
   position: absolute;
   left: 50%;
   top: 50%;
-  width: var(--knob-size);
-  height: var(--knob-size);
-  margin: calc(var(--knob-size) / -2) 0 0 calc(var(--knob-size) / -2);
+  width: var(--fitted-knob-size);
+  height: var(--fitted-knob-size);
+  margin: calc(var(--fitted-knob-size) / -2) 0 0 calc(var(--fitted-knob-size) / -2);
   border: 1px solid #ffd782;
   border-radius: 50%;
   background: var(--amber);
   opacity: .92;
   pointer-events: none;
   will-change: transform;
+}
+.track-2d .knob {
+  --fitted-knob-size: min(var(--knob-size), calc((min(100cqw, 100cqh) - 4px) * .75));
 }
 .track[data-held="true"] .knob { box-shadow: 0 0 0 .4rem rgba(242, 191, 87, .28); }
 .readout { text-align: center; font-weight: 650; font-size: .95rem; font-variant-numeric: tabular-nums; }
@@ -242,6 +268,13 @@ pre {
 .secondary { padding: .25rem .35rem; }
 .secondary > summary { min-height: 1.2rem; font-size: .78rem; }
 .secondary button { width: 100%; padding-inline: .35rem; }
+
+@container cockpit (max-height: 260px) {
+  /* Keep 44px connection targets while recovering space lost to browser chrome. */
+  .connection button { min-height: 44px; }
+  header img { width: min(2rem, 44px); height: min(2rem, 44px); }
+  .motor-controls, .servo-controls { padding: .25rem; }
+}
 
 @container cockpit (max-width: 680px) {
   #connection { max-width: 8.5rem; text-wrap: balance; font-size: .75rem; }

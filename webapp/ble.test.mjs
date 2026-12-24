@@ -513,7 +513,7 @@ test("JogSender over BleConsole queues other commands behind the active GATT wri
 // Runs the real app.mjs against the real ble.mjs in a fake DOM and a fake BLE device.
 const html = await readFile(new URL("./dist/index.html", import.meta.url), "utf8");
 
-async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
+async function loadApp({ angles = { bucket: 100, fork: 50 }, viewport, width = 844, height = 390 } = {}) {
   const knownIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
   const element = (id) => {
     const listeners = {};
@@ -545,8 +545,10 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
     },
   };
   const documentListeners = {};
+  const viewportStyle = {};
   const document = {
     visibilityState: "visible",
+    documentElement: { style: { setProperty(name, value) { viewportStyle[name] = value; } } },
     getElementById: byId,
     addEventListener(name, callback) { (documentListeners[name] ??= []).push(callback); },
     querySelectorAll(selector) {
@@ -585,8 +587,10 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
   const navigator = { bluetooth: { requestDevice: async () => device } };
   const windowListeners = {};
   const portrait = new EventTarget();
-  portrait.matches = false;
+  portrait.matches = width < height;
+  const visualViewport = viewport ? Object.assign(new EventTarget(), { width, height, offsetLeft: 0, offsetTop: 0, scale: 1 }, viewport) : undefined;
   const window = {
+    innerWidth: width, innerHeight: height, visualViewport,
     isSecureContext: true,
     addEventListener(name, callback) { (windowListeners[name] ??= []).push(callback); },
     matchMedia(query) {
@@ -600,7 +604,11 @@ async function loadApp({ angles = { bucket: 100, fork: 50 } } = {}) {
 
   const settle = () => wait(25);
   const app = {
-    writes, state, clock, document,
+    writes, state, clock, document, window, viewportStyle,
+    viewport(values, name = "resize") {
+      Object.assign(visualViewport, values);
+      visualViewport.dispatchEvent(new Event(name));
+    },
     async receive(...lines) { emit(lines); await settle(); },
     fireWindow(name) { for (const callback of windowListeners[name] ?? []) callback({}); },
     fireDocument(name) { for (const callback of documentListeners[name] ?? []) callback({}); },
@@ -714,6 +722,95 @@ test("the rotated fallback preserves both drive axes and cancels held sticks on 
   await app.holdDrive(0, 1, 4);
   assert.equal(app.text("drive-value"), "Bal -100 % · Jobb -100 %");
   await app.releaseDrive(4);
+});
+
+test("visible viewport shrink and restoration update the cockpit without cancelling unchanged gestures", async () => {
+  const app = await loadApp({ viewport: { height: 351 } });
+  assert.equal(app.viewportStyle["--viewport-height"], "351px");
+  assert.equal(app.viewportStyle["--viewport-width"], "844px");
+  await app.connect();
+  await app.hold("bucket", 1);
+  await app.holdDrive(1, 0);
+  app.fireWindow("resize");
+  app.viewport({ height: 351 });
+  assert.equal(app.el("bucket-track").dataset.held, "true");
+  assert.equal(app.el("drive-track").dataset.held, "true");
+  app.viewport({ height: 300, offsetTop: 30 }, "scroll");
+  await app.settle();
+  assert.equal(app.viewportStyle["--viewport-height"], "300px");
+  assert.equal(app.viewportStyle["--viewport-top"], "30px");
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("drive-value"), "Bal 0 % · Jobb 0 %");
+  assert.equal(app.jogWrites().at(-1), "servojog 0 0");
+  assert.equal(app.driveWrites().at(-1), "drivejog 0 0 0");
+  // Pointer moves from the cancelled gesture cannot restart the motors.
+  await app.dragDrive(1, 0);
+  await app.drag("bucket", 1);
+  assert.equal(app.text("bucket-value"), "0 %");
+  assert.equal(app.text("drive-value"), "Bal 0 % · Jobb 0 %");
+  Object.assign(app.window.visualViewport, { height: 390, offsetTop: 0 });
+  app.fireWindow("pageshow");
+  assert.equal(app.viewportStyle["--viewport-height"], "390px");
+  assert.equal(app.viewportStyle["--viewport-top"], "0px");
+  await app.press("disconnect");
+});
+
+test("viewport sizing recovers after hidden-page events and delayed browser geometry", async () => {
+  const app = await loadApp({ viewport: {} });
+  app.document.visibilityState = "hidden";
+  app.viewport({ height: 0 });
+  assert.equal(app.viewportStyle["--viewport-height"], "390px");
+  app.window.visualViewport.height = 351;
+  app.document.visibilityState = "visible";
+  app.fireDocument("visibilitychange");
+  assert.equal(app.viewportStyle["--viewport-height"], "351px");
+  app.fireWindow("pageshow");
+  assert.equal(app.viewportStyle["--viewport-height"], "351px");
+  app.viewport({ height: 390 });
+  assert.equal(app.viewportStyle["--viewport-height"], "390px");
+});
+
+test("pinch zoom keeps layout size, releases motion and survives rotation before unzooming", async () => {
+  const app = await loadApp({ viewport: { height: 351 } });
+  await app.connect();
+  await app.holdDrive(1, 0);
+  app.viewport({ scale: 2, width: 422, height: 175.5, offsetLeft: 20, offsetTop: 10 });
+  await app.settle();
+  assert.equal(app.viewportStyle["--viewport-width"], "844px");
+  assert.equal(app.viewportStyle["--viewport-height"], "351px");
+  assert.equal(app.viewportStyle["--viewport-left"], "0px");
+  assert.equal(app.driveWrites().at(-1), "drivejog 0 0 0");
+  app.window.innerWidth = 390; app.window.innerHeight = 844;
+  app.orient(true);
+  assert.equal(app.viewportStyle["--viewport-width"], "390px");
+  assert.equal(app.viewportStyle["--viewport-height"], "844px");
+  app.viewport({ scale: 1, width: 390, height: 760, offsetLeft: 0, offsetTop: 0 });
+  assert.equal(app.viewportStyle["--viewport-height"], "760px");
+  app.window.innerWidth = 844; app.window.innerHeight = 390;
+  app.orient(false);
+  app.viewport({ width: 844, height: 351 });
+  assert.equal(app.viewportStyle["--viewport-width"], "844px");
+  assert.equal(app.viewportStyle["--viewport-height"], "351px");
+  await app.press("disconnect");
+});
+
+test("missing or invalid visual viewport falls back to finite layout dimensions", async () => {
+  const absent = await loadApp();
+  assert.equal(absent.viewportStyle["--viewport-width"], "844px");
+  assert.equal(absent.viewportStyle["--viewport-height"], "390px");
+  absent.window.innerHeight = 350; absent.fireWindow("resize");
+  assert.equal(absent.viewportStyle["--viewport-height"], "350px");
+  const app = await loadApp({ viewport: { height: 351 } });
+  for (const invalid of [{ width: NaN }, { height: 0 }, { height: -1 }, { scale: NaN }, { scale: 0 }, { scale: -1 }]) {
+    app.viewport({ width: 844, height: 351, scale: 1, ...invalid });
+    assert.equal(app.viewportStyle["--viewport-height"], "390px");
+  }
+  app.viewport({ width: 800, height: 300, scale: 1, offsetLeft: 999, offsetTop: NaN });
+  assert.equal(app.viewportStyle["--viewport-left"], "44px");
+  assert.equal(app.viewportStyle["--viewport-top"], "0px");
+  const saved = { ...app.viewportStyle };
+  app.window.innerHeight = 0; app.fireWindow("resize");
+  assert.deepEqual(app.viewportStyle, saved);
 });
 
 test("page wiring: the knob position is the amplitude and the percent is linear between the floor and the cap", async () => {

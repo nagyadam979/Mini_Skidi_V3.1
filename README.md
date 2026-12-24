@@ -48,6 +48,14 @@ A `webapp/dist/` a statikus forrás és a kiszolgálandó könyvtár. A BLE-átv
 és az offline betöltés célzott ellenőrzése a `node --test webapp/ble.test.mjs`
 paranccsal futtatható.
 
+A telefonos elrendezés valódi böngészős regressziótesztje a
+`node --test webapp/layout.test.mjs`. Ehhez külön telepített Playwright és annak
+Chromium böngészője szükséges (`playwright install chromium --only-shell`);
+a projekt nem telepít új futásidejű függőséget. Meglévő külső telepítés esetén
+a `PLAYWRIGHT_MODULE` a Playwright csomag könyvtárára állítható.
+A teszt a látható terület 10%-os csökkenését, visszaállását, forgatást és nagyobb
+betűméretet ellenőriz; valódi telefonos címsor- és billentyűzetanimációt nem emulál.
+
 ## Fordítás, feltöltés, tesztek
 
 ```sh
