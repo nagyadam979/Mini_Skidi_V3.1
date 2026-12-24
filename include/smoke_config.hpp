@@ -5,14 +5,12 @@
 #if __has_include("secrets.hpp")
 #include "secrets.hpp"
 #endif
-#ifndef MINI_SKIDI_WIFI_SSID
-#define MINI_SKIDI_WIFI_SSID "your-wifi-ssid"
-#endif
-#ifndef MINI_SKIDI_WIFI_PASSWORD
-#define MINI_SKIDI_WIFI_PASSWORD "your-wifi-password"
-#endif
 #ifndef MINI_SKIDI_OTA_PASSWORD
 #define MINI_SKIDI_OTA_PASSWORD "change-me-ota"
+#endif
+
+#ifndef MINI_SKIDI_SERVICE_AP_PASSWORD
+#define MINI_SKIDI_SERVICE_AP_PASSWORD ""
 #endif
 
 namespace smoke {
@@ -35,11 +33,13 @@ constexpr bool RIGHT_DIRECTION_INVERTED = false;
 constexpr bool ARM_DIRECTION_INVERTED = false;
 
 constexpr uint32_t SERIAL_BAUD = 115200;
-// Wi-Fi and OTA credentials live in the git-ignored include/secrets.hpp
-// (copy include/secrets.example.hpp). Without it, placeholders keep the host
-// tests and a clean build working, but the robot will not join any network.
-constexpr char WIFI_STA_SSID[] = MINI_SKIDI_WIFI_SSID;
-constexpr char WIFI_STA_PASSWORD[] = MINI_SKIDI_WIFI_PASSWORD;
+// Service AP and OTA credentials live in the git-ignored include/secrets.hpp.
+constexpr char SERVICE_AP_SSID[] = "Mini-Skidi-Service";
+// Empty credentials disable the service AP; never fall back to an open hotspot.
+constexpr char SERVICE_AP_PASSWORD[] = MINI_SKIDI_SERVICE_AP_PASSWORD;
+static_assert(sizeof(SERVICE_AP_PASSWORD) == 1 ||
+              (sizeof(SERVICE_AP_PASSWORD) >= 9 && sizeof(SERVICE_AP_PASSWORD) <= 64),
+              "Service AP password must be empty (disabled) or 8-63 characters");
 constexpr char OTA_HOSTNAME[] = "mini-skidi-v31";
 constexpr char OTA_PASSWORD[] = MINI_SKIDI_OTA_PASSWORD;
 constexpr uint16_t TELNET_PORT = 23;
@@ -180,7 +180,6 @@ static_assert(ARM_DEFAULT_DUTY_PERCENT >= 1 && ARM_MAX_DUTY_PERCENT <= 100);
 static_assert(ARM_MAX_DURATION_MS <= 3000,
               "Arm timeout stays within the documented 3-4 s lift limit; "
               "there are no limit switches and stall current is unmeasured");
-static_assert(sizeof(WIFI_STA_PASSWORD) - 1 >= 8,
-              "WPA2 station password must contain at least 8 characters");
+
 
 }  // namespace smoke

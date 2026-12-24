@@ -973,15 +973,14 @@ bool otaInProgress = false;
 bool wirelessReady = false;
 bool telnetConnected = false;
 uint32_t lastOtaProgressAtMs = 0;
-volatile uint8_t lastWifiDisconnectReason = 0;
-volatile bool wifiDisconnectSeen = false;
 bool wifiEventsRegistered = false;
-#ifdef MINI_SKIDI_BLE_CONSOLE
-bool monitorRequested = false;
-bool monitorActive = false;
-constexpr uint32_t MonitorStopRetryMs = 1000;
-uint32_t monitorStopAttemptedAtMs = 0;
-#endif
+bool hotspotRequested = false, hotspotActive = false, hotspotStarted = false;
+constexpr uint32_t HotspotStopRetryMs = 1000;
+uint32_t hotspotStopAttemptedAtMs = 0;
+
+bool wirelessLinkAvailable() {
+  return WiFi.getMode() == WIFI_AP && WiFi.AP.started();
+}
 
 constexpr size_t SERIAL_LINE_CAPACITY = 96;
 struct LineInput {
@@ -1075,9 +1074,9 @@ void printHelp() {
   Console.println("  stop left | stop right | stop arm | stop all");
   Console.println("  log | log prev | log clear | log save  (event log)");
 #ifdef MINI_SKIDI_BLE_CONSOLE
-  Console.println("  monitor on | monitor off (BLE or USB)");
+  Console.println("  hotspot on | hotspot off (service WiFi AP; BLE or USB)");
   Console.println("  BLE pulses max 500 ms; level via USB or TCP");
-  Console.println("  status | help | diag (UDP diagnostics when monitoring)");
+  Console.println("  status | help | diag (UDP diagnostics on service hotspot)");
 #else
   Console.println("  status | help | diag (UDP diagnostics on port 3233)");
 #endif
@@ -1110,24 +1109,14 @@ void printStatus() {
   Console.printf("  BLEDIAG sec_rc=%d enc=%d flags=%u pk=%d repeat=%u disc=%d\n", ble.diagnostics.securityInitiate,
                  ble.diagnostics.encStatus, ble.diagnostics.encFlags, ble.diagnostics.passkeyAction,
                  ble.diagnostics.repeatPairing, ble.diagnostics.disconnectReason);
-  if (!monitorRequested && !monitorActive) {
-    Console.println("  monitor=off, WiFi=off, OTA=offline");
-  } else
 #endif
-  {
-    const String networkName = WiFi.SSID();
-    const String networkIp = WiFi.localIP().toString();
-    Console.printf(
-        "STATUS fault=%s, WiFi_mode=%u, wireless=%s, SSID=%s, IP=%s, link=%s, OTA=%s\n",
-        digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "ACTIVE" : "clear",
-        static_cast<unsigned int>(WiFi.getMode()),
-        wirelessReady ? "ready" : "pending/unavailable", networkName.c_str(),
-        networkIp.c_str(),
-        WiFi.status() == WL_CONNECTED ? "connected" : "disconnected",
-        otaInProgress ? "active" : (wirelessReady ? "ready" : "offline"));
-#ifdef MINI_SKIDI_BLE_CONSOLE
-    Console.printf("  monitor=%s\n", monitorRequested ? (wirelessReady ? "ready" : "connecting") : "stopping");
-#endif
+  if (!hotspotRequested && !hotspotActive) {
+    Console.println("  hotspot=off, WiFi=off, OTA=offline");
+  } else {
+    Console.printf("  hotspot=%s, SSID=%s, IP=%s, OTA=%s\n",
+                   hotspotRequested ? (wirelessReady ? "ready" : "starting") : "stopping",
+                   smoke::SERVICE_AP_SSID, WiFi.softAPIP().toString().c_str(),
+                   otaInProgress ? "active" : (wirelessReady ? "ready" : "offline"));
   }
   Console.printf("  DRV8833 GPIO%u level=%s observed_faults=%lu last_fault_ms=%lu irq_pending=%u; connection unverified, HIGH may be pull-up\n",
                  smoke::PIN_ARM_FAULT, digitalRead(smoke::PIN_ARM_FAULT) == LOW ? "LOW" : "HIGH",
@@ -1299,14 +1288,13 @@ void handleStop(char* const* tokens, const size_t tokenCount) {
 }
 
 bool actuatorStartAllowed() {
-#ifdef MINI_SKIDI_BLE_CONSOLE
-  if (monitorRequested != monitorActive) {
+  if (hotspotRequested != hotspotActive ||
+      (hotspotRequested && !wirelessReady)) {
     guardReason = evlog::Monitor;
-    rejectCommand("monitor mode transition pending");
+    rejectCommand("hotspot transition pending");
     return false;
   }
-#endif
-  if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
+  if (wirelessReady && !wirelessLinkAvailable()) {
     stopAll("WiFi disconnected");
     guardReason = evlog::WiFiLost;
     rejectCommand("WiFi link changed; wait for console recovery");
@@ -1628,26 +1616,28 @@ void handleCommand(char* line, ConsoleSource source = ConsoleSource::Usb) {
   if (tokenCount == 0) {
     return;
   }
-#ifdef MINI_SKIDI_BLE_CONSOLE
-  if (std::strcmp(tokens[0], "monitor") == 0) {
+  if (std::strcmp(tokens[0], "hotspot") == 0) {
     if (source == ConsoleSource::Tcp) {
-      rejectCommand("monitor mode requires authenticated BLE or USB");
+      rejectCommand("hotspot requires authenticated BLE or USB");
     } else if (tokenCount != 2 || (std::strcmp(tokens[1], "on") != 0 && std::strcmp(tokens[1], "off") != 0)) {
-      rejectCommand("use: monitor on|off");
+      rejectCommand("use: hotspot on|off");
     } else if (otaInProgress) {
-      rejectCommand("monitor mode cannot change during OTA");
+      rejectCommand("hotspot cannot change during OTA");
+    } else if (std::strcmp(tokens[1], "on") == 0 && sizeof(smoke::SERVICE_AP_PASSWORD) == 1) {
+      rejectCommand("configure MINI_SKIDI_SERVICE_AP_PASSWORD before starting hotspot");
     } else {
       const bool enable = std::strcmp(tokens[1], "on") == 0;
-      if (monitorRequested && !enable) monitorStopAttemptedAtMs = millis() - MonitorStopRetryMs;
-      monitorRequested = enable;
-      CauseScope cause(evlog::MonitorMode);
-      if (driveJogActive) stopAll("monitor transition", evlog::MonitorMode);
-      if (bucketServo.isJogging()) bucketServo.stop();  // A transition never waits for a jog hold.
-      if (forkServo.isJogging()) forkServo.stop();
-      Console.printf("Monitor requested: %s\n", monitorRequested ? "on" : "off");
+      if (hotspotRequested != enable) hotspotStopAttemptedAtMs = millis() - HotspotStopRetryMs;
+      hotspotRequested = enable;
+      stopAll("hotspot transition", evlog::MonitorMode);
+      Console.printf("Hotspot requested: %s\n", enable ? "on" : "off");
+      if (enable && hotspotActive && wirelessReady)
+        Console.printf("Hotspot ready: SSID=%s, IP=%s\n", smoke::SERVICE_AP_SSID, WiFi.softAPIP().toString().c_str());
+      else if (!enable && !hotspotActive) Console.println("Hotspot off: WiFi stopped");
     }
     return;
   }
+#ifdef MINI_SKIDI_BLE_CONSOLE
   if (source == ConsoleSource::Usb && tokenCount == 2 &&
       std::strcmp(tokens[0], "ble") == 0 && std::strcmp(tokens[1], "passkey") == 0) {
     // Pairing information is local and never enters mirrored output or history.
@@ -1775,7 +1765,7 @@ void serviceTelnet() {
     return;
   }
 
-  if (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED) {
+  if (!wirelessLinkAvailable()) {
     stopAll("WiFi disconnected");
     return;  // Service teardown runs only after PWM has been released.
   }
@@ -1808,7 +1798,6 @@ void serviceTelnet() {
 }
 
 uint32_t wifiStartedAtMs = 0;
-uint8_t reportedWifiReason = 0;
 
 bool applyWifiTxPower() {
   const auto requested = static_cast<wifi_power_t>(smoke::WIFI_TX_POWER_QUARTER_DBM);
@@ -1824,31 +1813,19 @@ bool applyWifiTxPower() {
 
 void beginWireless() {
   WiFi.persistent(false);
-  const bool hostnameOk = WiFi.setHostname(smoke::OTA_HOSTNAME);
+  WiFi.setHostname(smoke::OTA_HOSTNAME);
   if (!wifiEventsRegistered) {
-    WiFi.onEvent(
-        [](WiFiEvent_t event, WiFiEventInfo_t info) {
-          if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-            lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
-            wifiDisconnectSeen = true;
-            Diagnostics.wifiEvent(event, info.wifi_sta_disconnected.reason);
-          } else if (event == ARDUINO_EVENT_WIFI_STA_START || event == ARDUINO_EVENT_WIFI_STA_CONNECTED ||
-                     event == ARDUINO_EVENT_WIFI_STA_GOT_IP || event == ARDUINO_EVENT_WIFI_STA_STOP) {
-            Diagnostics.wifiEvent(event, 0);
-          }
-        });
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t) {
+      if (event == ARDUINO_EVENT_WIFI_AP_START || event == ARDUINO_EVENT_WIFI_AP_STOP ||
+          event == ARDUINO_EVENT_WIFI_AP_STACONNECTED || event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED)
+        Diagnostics.wifiEvent(event, 0);
+    });
     wifiEventsRegistered = true;
   }
-  const bool modeOk = WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);  // One paced retry path, including reason 36.
-  const auto status = WiFi.begin(smoke::WIFI_STA_SSID, smoke::WIFI_STA_PASSWORD);
-  const bool powerOk = applyWifiTxPower();  // Core requires the station to be started.
   wifiStartedAtMs = millis();
-  Console.printf("WiFi STA: %s; begin status=%u, hostname=%s, mode=%s, TX=%s/%d quarter-dBm\n",
-                 smoke::WIFI_STA_SSID, static_cast<unsigned int>(status),
-                 hostnameOk ? "ok" : "failed", modeOk ? "ok" : "failed",
-                 powerOk ? "ok" : "failed", static_cast<int>(WiFi.getTxPower()));
-  Diagnostics.wifiSnapshot("WIFI_START");
+  hotspotStarted = WiFi.mode(WIFI_AP) && WiFi.softAP(smoke::SERVICE_AP_SSID, smoke::SERVICE_AP_PASSWORD);
+  if (hotspotStarted) applyWifiTxPower();
+  else Console.println("ERROR Hotspot start failed; retrying");
 }
 
 void startWirelessServices() {
@@ -1884,8 +1861,8 @@ void startWirelessServices() {
       });
   ArduinoOTA.begin();
 
-  const String ip = WiFi.localIP().toString();
-  Console.printf("WiFi connected: %s, IP=%s\n", smoke::WIFI_STA_SSID, ip.c_str());
+  const String ip = WiFi.softAPIP().toString();
+  Console.printf("Hotspot ready: SSID=%s, IP=%s\n", smoke::SERVICE_AP_SSID, ip.c_str());
   Console.printf("Raw TCP: %s:%u; OTA hostname: %s.local\n", ip.c_str(),
                  smoke::TELNET_PORT, smoke::OTA_HOSTNAME);
   wirelessReady = true;
@@ -1902,63 +1879,43 @@ void stopWirelessServices() {
   wirelessReady = false;
 }
 
-#ifdef MINI_SKIDI_BLE_CONSOLE
-void serviceMonitorMode() {
-  if (monitorRequested == monitorActive || otaInProgress || !allOutputsReleased()) return;
-  if (monitorRequested) {
-    wifiDisconnectSeen = false;
-    lastWifiDisconnectReason = reportedWifiReason = 0;
-    monitorActive = true;
+void serviceHotspotMode() {
+  if (hotspotRequested == hotspotActive || otaInProgress || !allOutputsReleased()) return;
+  if (hotspotRequested) {
+    hotspotActive = true;
     beginWireless();
     return;
   }
   const uint32_t nowMs = millis();
-  if (nowMs - monitorStopAttemptedAtMs < MonitorStopRetryMs) return;
-  monitorStopAttemptedAtMs = nowMs;
+  if (nowMs - hotspotStopAttemptedAtMs < HotspotStopRetryMs) return;
+  hotspotStopAttemptedAtMs = nowMs;
   if (wirelessReady) stopWirelessServices();
   if (!WiFi.mode(WIFI_OFF)) {
-    Console.println("Monitor stopping: WiFi shutdown failed; retrying");
+    Console.println("ERROR Hotspot shutdown failed; retrying");
     return;
   }
-  monitorActive = false;
-  wifiDisconnectSeen = false;
-  Console.println("Monitor off: WiFi stopped");
+  hotspotActive = hotspotStarted = false;
+  Console.println("Hotspot off: WiFi stopped");
 }
-#endif
 
 void serviceWireless() {
-  if (!allOutputsReleased()) return;
-  const uint8_t reason = lastWifiDisconnectReason;
-  if (reason != 0 && reason != reportedWifiReason) {
-    reportedWifiReason = reason;
-    const char* name = WiFi.STA.disconnectReasonName(static_cast<wifi_err_reason_t>(reason));
-    Console.printf("WiFi disconnected: %u (%s); STA retry remains enabled\n",
-                   reason, name[0] ? name : "UNKNOWN");
-  }
-  const uint32_t nowMs = millis();
-  if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
+  if (!allOutputsReleased() || !hotspotActive || !hotspotRequested) return;
+  if (wirelessReady && !wirelessLinkAvailable()) {
     stopWirelessServices();
-    wifiStartedAtMs = nowMs;
+    hotspotStarted = false;
+    wifiStartedAtMs = millis();
   }
-  wifiDisconnectSeen = false;
-  if (WiFi.status() == WL_CONNECTED) {
+  if (hotspotStarted && wirelessLinkAvailable()) {
     if (!wirelessReady) startWirelessServices();
-    return;
-  }
-  if (static_cast<uint32_t>(nowMs - wifiStartedAtMs) >= smoke::WIFI_RETRY_INTERVAL_MS) {
-    wifiStartedAtMs = nowMs;
-    // No scan/AP or tight reconnect loop. Reapply only the configured station.
-    const auto status = WiFi.begin(smoke::WIFI_STA_SSID, smoke::WIFI_STA_PASSWORD);
-    applyWifiTxPower();
-    Diagnostics.retry(static_cast<unsigned>(status));
+  } else if (millis() - wifiStartedAtMs >= smoke::WIFI_RETRY_INTERVAL_MS) {
+    beginWireless();
+    if (hotspotStarted && wirelessLinkAvailable()) startWirelessServices();
   }
 }
 
 void serviceNetwork() {
-#ifdef MINI_SKIDI_BLE_CONSOLE
-  serviceMonitorMode();
-  if (!monitorActive || !monitorRequested) return;
-#endif
+  serviceHotspotMode();
+  if (!hotspotActive || !hotspotRequested) return;
   // OTA authenticates and writes flash before onStart; never service it powered.
   serviceWireless();
   if (wirelessReady) { Diagnostics.startTransport(); ArduinoOTA.handle(); }
@@ -1974,7 +1931,7 @@ void serviceSafety() {
     stopAll("BLE disconnected", evlog::LinkLost);
   }
 #endif
-  if (wirelessReady && (wifiDisconnectSeen || WiFi.status() != WL_CONNECTED)) {
+  if (wirelessReady && !wirelessLinkAvailable()) {
     stopAll("WiFi disconnected");
     telnetInput = {};
   }
@@ -2052,9 +2009,6 @@ void setup() {
   printHelp();
   Console.println("READY - waiting for USB commands; CR, LF and CRLF accepted");
   Console.flush();
-#ifndef MINI_SKIDI_BLE_CONSOLE
-  beginWireless();
-#endif
 }
 
 void loop() {

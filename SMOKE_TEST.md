@@ -1,7 +1,7 @@
 # Mini Skidi V3.1 – kézi motor-smoke teszt
 
 Az alapértelmezett firmware USB-s vagy közvetlen telefonos BLE-konzolról vezérli a bal és
-jobb hajtómotort, a kart, a kanál- és a villaszervót. A monitor módban elérhető
+jobb hajtómotort, a kart, a kanál- és a villaszervót. A kérésre induló szerviz-hotspoton elérhető
 a **nyers TCP** konzol, az UDP-hibamonitor és az OTA. Bekapcsoláskor nincs automatikus
 mozgás vagy szervó-PWM; a GPIO1/0 szervójel LOW. A LED nem inicializálódik.
 
@@ -14,7 +14,7 @@ kikapcsolja az Arduino core saját naplóit és a C++ kivételkezelést a fordí
 forrásokban. A firmware konzol- és UDP-diagnosztikája elérhető.
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -e esp32-c3-supermini-ble-ota -e esp32-c3-supermini-smoke -e esp32-c3-supermini-ota
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble -e esp32-c3-supermini-ble-ota
 python3 test/run_smoke_tests.py
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p monitor_test.py
 ```
@@ -24,10 +24,10 @@ helyettesített platform-I/O-val, AddressSanitizer/UndefinedBehaviorSanitizer me
 Ellenőrzi a sorvégeket, hibás bemenetet, szervóimpulzusokat és kölcsönös kizárást,
 rámpát, timeoutot, ismételt parancsokat,
 időszámláló-túlcsordulást, faultot, LEDC-hibákat, a `level` statikus szintpróbát,
-a pad-visszaolvasást, a WiFi/OTA/TCP kezelési sorrendet, valamint a BLE-s impulzuskorlátot,
+a pad-visszaolvasást, a szerviz-AP/OTA/TCP kezelési sorrendet, valamint a BLE-s impulzuskorlátot,
 a STOP elsőbbségét és a korábbi BLE-munkamenet parancsainak eldobását, valamint az eseménynaplót
 (gyűrű, flash-mentés csak nyugalomban, `log prev/clear/save`, hibás blob figyelmen kívül hagyása). A BLE-s
-firmware buildjében a monitor mód indítása, leállítása és az OTA-val való kölcsönös kizárás is fut.
+firmware buildjében a szerviz-hotspot indítása, leállítása, hibák utáni újrapróbálása és az OTA-val való kölcsönös kizárás is fut.
 Az ideiglenes fordítási fájlokat automatikusan eltávolítja. A build és a hostteszt
 nem igazolja a bekötést, a fizikai PWM-jelet, a nyomatékot vagy a hardver mozgását;
 a hoszton a pad-szint is szimulált érték.
@@ -195,7 +195,7 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
     folytatódik” viselkedés megszűnt. Ha a kliens a helyzetet 3 s-nál tovább akarja
     tartani, 200 ms-onként küldjön `servojog 0 0`-t (az app oldali életjel).
   * **Azonnali leválás** marad: `stop all`, `servo <név> off`, BLE-kapcsolatvesztés,
-    monitor-átmenet, fault/LEDC-hiba, OTA és WiFi-kiesés; ezek a tartást nem várják meg.
+    hotspot-átmenet, fault/LEDC-hiba, OTA és WiFi-kiesés; ezek a tartást nem várják meg.
 * Leválás után a fizikai helyzet **ismeretlen** (nincs tartónyomaték-garancia, a mechanika
   elmozdulhat); a becslés megmarad, az újraindítás ugyanabból a becsült szögből kezdődik,
   **ugrás és az 1 s pihenő nélkül**. A sima `servo <név> <szög>` parancs 1 s pihenője marad.
@@ -204,10 +204,10 @@ A százalék a **célsebesség**: a tényleges sebesség ehhez gyorsuláskorlát
   `FORK_JOG_START_ANGLE`). Mivel nincs visszajelzés, ilyenkor a valódi szervó **egyszer
   megugorhat** ehhez a szöghez, a saját sebességével. Erre a gombot óvatosan indítsd.
 * Egy tengelyre küldött kitérés (a másik `0`) a leválasztott másik szervót **nem** indítja el.
-* A szokásos őrök érvényesek: fault, LEDC-hibaretesz, OTA, monitor-átmenet;
+* A szokásos őrök érvényesek: fault, LEDC-hibaretesz, OTA, hotspot-átmenet;
   a `servojog` DC-motor mellett is használható, de sima `servo <név> <szög>` nem indul,
   amíg az adott szervó aktív. A `stop all`, `servo <név> off`, DRV8833-fault,
-  OTA, monitor-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
+  OTA, hotspot-kérés és BLE-kapcsolatvesztés azonnal leállítja a jogot és törli a sebességet.
   BLE-ről indított jog kapcsolatvesztéskor azonnal leáll (a tartott helyzet is BLE-mozgásnak számít);
   a sebesség-holtember (500 ms) megegyezik a BLE-korláttal, a helyzettartás 3 s-ig
   a `ble_console` módosítása nélkül, csak a `main.cpp`-ban valósul meg.
@@ -271,7 +271,7 @@ határt teszi valósághoz közelivé, a pozíciót nem méri.
   nem engedi túllépni őket), vagy `min` ≥ `max`, vagy a két határ közti tartomány
   **kisebb 10°-nál** (`SERVO_CAL_MIN_SPAN_DEG`).
 * Futó DC-motor, a szervón folyamatban lévő sima `servo <szög>` parancs, OTA,
-  DRV8833-fault, LEDC-hibaretesz vagy monitor-átmenet közben.
+  DRV8833-fault, LEDC-hibaretesz vagy hotspot-átmenet közben.
 
 **Mentés és visszaállítás:**
 
@@ -380,10 +380,10 @@ akkor is, ha a munkamenetben semmi nem mozdult, ezért a panelon észrevétlenü
 | 16 | `JOGSUM N cmds gap min=A max=B ms` | másodpercenkénti összegzés aktív `servojog` mellett (a nem naplózott parancsokat is számolja): a = parancsok száma, tag = legkisebb, b = legnagyobb köz (ms); az elengedés előtt is kiírja a félkész ablakot |
 | 17 | `PWR <ok>` | indításkor, a tápellátás/újraindítás oka: `poweron`, `usb`, `sw`, `panic`, `BROWNOUT` (tápprobléma!), `int_wdt`, `task_wdt`, … |
 
-`JOGREJ` okok: 1 hibás darabszám, 2 hibás érték, 3 monitor mód átmenet, 4 WiFi-szakadás,
+`JOGREJ` okok: 1 hibás darabszám, 2 hibás érték, 3 hotspot-átmenet, 4 WiFi-szakadás,
 5 LEDC-hiba, 6 OTA, 7 DRV8833 fault, 8 DC-motor aktív, 9 szervó mással foglalt, 10 a jog
 indítása sikertelen. `RELEASE` okok: `idle` (550 ms parancs nélkül), `stopall`, `link` (BLE
-lekapcsolódás), `servooff` (`servo ... off`), `monitor` (monitor mód), `fault` (fault vagy LEDC-hiba),
+lekapcsolódás), `servooff` (`servo ... off`), `monitor` (szerviz-hotspot átmenete; a naplótag kompatibilitás miatt megmaradt), `fault` (fault vagy LEDC-hiba),
 `motor` (DC-motor átvette), `other` (pl. WiFi-szakadás).
 
 **Panel/akku mellett (USB nélkül) használva:** végezd a mozgatást, hagyd nyugalomban legalább 2–3 s-ig
@@ -477,7 +477,7 @@ sebesség-holtembere (500 ms) ugyanezt a korlátot használja, ezért folyamatos
 klienstől ismételt `servojog` frissítés kell; a mozgás nélküli helyzettartás
 (`SERVO_JOG_IDLE_RELEASE_MS`, 3 s) a BLE-s `stop all` és a kapcsolatvesztés hatására
 azonnal megszűnik.
-A `level` statikus mérőpróba USB-ről vagy az aktív monitor mód TCP-konzoljáról érhető el. A
+A `level` statikus mérőpróba USB-ről vagy az aktív szerviz-hotspot TCP-konzoljáról érhető el. A
 mozgás egyenként indított, véges impulzusokból áll. A meglévő 1 s pihenőidő továbbra is
 érvényes.
 
@@ -520,90 +520,81 @@ párosítási eljárás 30 s-os időtúllépése (`enc=13`, `disc=534`) után ma
   felügyeleti időn túl. Visszatéréskor csatlakozz újra, kérj `status`-t, és figyeld,
   hogy a robot csak új motorparancs után indul-e.
 - A teljes fogyasztást a boost 5 V kimenetén mérd azonos akkuállapotnál. Hasonlítsd
-  össze a kikapcsolt és bekapcsolt monitor mód átlag- és csúcsáramát álló motorokkal,
+  össze a kikapcsolt és bekapcsolt szerviz-hotspot átlag- és csúcsáramát álló motorokkal,
   majd azonos motorimpulzusokkal. A build és a hostteszt a rádiós stabilitást és az
   áramfelvételt nem méri.
 
-## Monitor mód
+## Szerviz-hotspot és OTA
 
-A BLE-konzolon vagy az USB-soros konzolon küldd a `monitor on` parancsot.
-A robot a beállított WiFi-hálózatra kapcsolódik, és elindítja a jelszavas OTA-t,
-a nyers TCP-konzolt (23-as port) és az UDP-hibamonitort (3233-as port). A BLE
-és az USB-konzol továbbra is használható. A `status` mutatja a kapcsolódás
-állapotát és az IP-címet. A számítógépről a TCP-konzolhoz használható az
-`nc mini-skidi-v31.local 23`, a külön naplózáshoz pedig a [hibamonitor](#vezeték-nélküli-hibamonitor).
+A normál vezérlés közvetlen BLE-kapcsolaton működik. Bekapcsoláskor a WiFi ki van
+kapcsolva; nincs routerhez csatlakozó STA mód, automatikus hálózatkeresés vagy
+WiFi-s indulás. A régi `monitor on/off` parancs és a csak WiFi-s buildprofilok megszűntek.
 
-A `monitor off` parancs lezárja a hálózati szolgáltatásokat, és kikapcsolja
-a WiFi-t. Az átváltás megvárja a motorok és a szervójelek leállását; addig új
-mozgás nem indítható. OTA alatt nem lehet módot váltani. Az észlelt WiFi- vagy
-TCP-szakadás a monitor módban is leállítja a mozgást. A mód a BLE-kapcsolat
-bontása után is aktív marad. Minden újraindítás után kikapcsolt állapotból indul.
+A párosított BLE-konzolon vagy az USB-soros konzolon küldd:
 
-Az aktív monitor mód és egy már futó, hálózaton elérhető WiFi-s firmware is
-fogadhatja a BLE-firmware-t az eredeti OTA-partícióra. A számítógép legyen
-ugyanazon a hálózaton, és állítsd be a futó firmware-hez tartozó OTA-jelszót.
-
-```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble-ota -t upload
+```text
+hotspot on
+status
+hotspot off
 ```
 
-Ha a telefon még nincs párosítva, add meg a `123456` párosítási kódot. A kódot
-az USB-soros konzolon a `ble passkey` paranccsal is ellenőrizheted. Párosított telefonról
-újra bekapcsolható a monitor mód a következő OTA-frissítéshez.
+A webappban ugyanez a **Diagnosztika → Firmware válaszai** résznél érhető el.
+A `Hotspot requested: on` csak a kérés elfogadása; a `Hotspot ready:` sor és a
+`status` `hotspot=ready, ... OTA=ready` értéke jelzi a szolgáltatások indulását.
+A telefon vagy laptop WiFi-beállításaiban csatlakozz a **Mini-Skidi-Service**
+2,4 GHz-es hálózatra. A hálózat nem biztosít internetet; maradj rajta akkor is,
+ha az operációs rendszer erre figyelmeztet. Az ESP alapértelmezett címe **192.168.4.1**.
 
-## WiFi és OTA
+A hotspot WPA2-jelszava az ignored `include/secrets.hpp` fájl
+`MINI_SKIDI_SERVICE_AP_PASSWORD` értéke; 8–63 karakter. Ez különbözik az
+OTA-feltöltés jelszavától. A firmware nem írja ki egyik jelszót sem a konzolra
+vagy a naplóba. Hiányzó hotspot-jelszóval a parancs elutasításra kerül;
+nyitott hotspot nem indul. Új környezetben az `include/secrets.example.hpp`
+a konfiguráció mintája. A korábbi routeradatokra nincs szükség.
 
-Ugyanezeket a szolgáltatásokat a monitor mód kapcsolja be az alapértelmezett
-BLE-firmware-ben. Az `esp32-c3-supermini-smoke` és `esp32-c3-supermini-ota`
-környezetek WiFi-s firmware-e automatikusan indítja őket.
+A hotspot indítása és leállítása megállítja a motorokat, leválasztja a szervójeleket,
+és megvárja az összes kimenet sikeres elengedését. Függő hálózatváltás és AP-indítás
+alatt új mozgás nem indul. A BLE-kapcsolat megmarad; a hotspot a telefon BLE-bontása
+után is bekapcsolva marad. OTA közben nem lehet ki- vagy bekapcsolni. Sikertelen
+AP-indítás után 30 másodpercenként, sikertelen WiFi-leállítás után másodpercenként
+próbálkozik újra; a konzol közben használható. A `Hotspot off: WiFi stopped`
+jelzi a tényleges leállást. Újraindulás után ismét ki van kapcsolva a WiFi.
 
-A robot akkumulátorról is kizárólag az `include/secrets.hpp`-ben megadott helyi
-hálózatra csatlakozik (minta: `include/secrets.example.hpp`; a fájl nincs verziókezelve). Nincs saját hozzáférési pont
-vagy külön háttérkeresés. Ha a kapcsolat nem jön létre vagy megszakad, 30 másodperces
-időközzel újrapróbálkozik; az USB-konzol közben használható. A TCP és OTA a kapcsolat
-helyreállásakor újraindul. A WiFi-műveletek megvárják a motorok PWM-leválasztását;
-álló motorok mellett a loop röviden átadja a CPU-t az ütemezőnek.
-
-A maximális WiFi-adóteljesítmény 8,5 dBm; ezzel ezen a panelen a csatlakozás
-ellenőrizve. Az `include/smoke_config.hpp` `WIFI_TX_POWER_QUARTER_DBM` értéke
-(negyed-dBm egységben: 34) mérés alapján kalibrálható, ha a kapcsolat vagy a
-szükséges hatótáv indokolja.
-
-```sh
-nc mini-skidi-v31.local 23
-```
-
-A konzol induláskor a WiFi API visszatérési státuszát, csatlakozáskor az IP-címet,
-új hibakódnál annak számát és nevét írja ki; nincs ismétlődő hálózati naplóáradat.
-A `36 (STA_LEAVING)` önmagában nem bizonyít hibás jelszót.
-
-Egyszerre egy távoli kliens fogadható. Az észlelt TCP-szakadás minden motort leállít;
-észrevétlen hálózati kimaradáskor a véges impulzus akkor is lejár. A naplózás
-korlátozott pufferből, rövid, nem blokkoló írásokkal történik. Nem olvasó vagy
-hiányzó kliensnél naplósorok elveszhetnek; az egyik kapcsolat nem tarthatja fel a másikat.
-A `status` a kiadott PWM duty-t és az aktuális vagy utolsó impulzus
-regiszterdiagnosztikáját mutatja; motorfordulatot vagy fizikai kimeneti jelet nem mér.
+A hotspoton a jelszavas ArduinoOTA, a nyers TCP-konzol (23) és az UDP-hibamonitor
+(3233) érhető el. Nincs böngészős firmware-feltöltő oldal. A laptopnak a hotspotra
+kell csatlakoznia a következő parancsokhoz:
 
 ```sh
-~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ota -t upload
+nc 192.168.4.1 23
+~/.platformio/penv/bin/pio run -e esp32-c3-supermini-ble-ota -t upload --upload-port 192.168.4.1
 ```
 
-OTA hostname: `mini-skidi-v31.local`. A jelszót a firmware az `include/secrets.hpp`
-`MINI_SKIDI_OTA_PASSWORD` értékéből, a feltöltés a `secrets.ini`-ből veszi (minta:
-`secrets.ini.example`), a kettőnek egyeznie kell. A fenti parancs az automatikusan
-induló WiFi-s firmware-t telepíti. Az OTA-t még nem futtató vezérlőre USB-n lehet
-feltölteni a firmware-t. A firmware az OTA kezelését már a hitelesítés és flash-előkészítés előtt
-elhalasztja, amíg minden motor PWM-kimenetét sikeresen leválasztotta. OTA közben
-motorparancs tiltott; OTA-hiba után sincs automatikus mozgás.
+Az OTA-jelszót a firmware az `include/secrets.hpp` `MINI_SKIDI_OTA_PASSWORD`
+értékéből, a feltöltő a `secrets.ini` `[ota_auth]` szakaszából veszi; a kettőnek
+egyeznie kell (minta: `secrets.ini.example`). A régi helyi fájlban a
+`[env:esp32-c3-supermini-ota]` szakasz nevét `[ota_auth]`-ra kell átírni,
+a jelszó megtartásával. A BLE-OTA build alapértelmezett célcíme is `192.168.4.1`.
+
+A firmware az OTA kezelését már a hitelesítés és flash-előkészítés előtt elhalasztja,
+amíg minden kimenetet sikeresen leválasztott. OTA közben motorparancs tiltott;
+OTA-hiba után sincs automatikus mozgás. Sikeres frissítés után az ESP újraindul,
+és a következő frissítés előtt ismét BLE-n kell kérni a hotspotot.
+Az OTA-t még nem futtató vezérlő első feltöltése USB-s.
+
+Egyszerre egy TCP-kliens fogadható. Az észlelt TCP-szakadás vagy AP-leállás megállítja
+a kimeneteket. A státusz a kiadott jeleket mutatja, fizikai motorfordulatot vagy
+szervószöget nem mér. A maximális WiFi-adóteljesítmény továbbra is a kalibrálható
+`WIFI_TX_POWER_QUARTER_DBM` értéke, jelenleg 34 (8,5 dBm); a szerviz-AP hatótávját
+valós hardverrel kell ellenőrizni.
 
 ## Vezeték nélküli hibamonitor
 
-A monitor mód bekapcsolása után a `monitor.py` külön UDP-csatornán figyeli
+A szerviz-hotspot bekapcsolása után a `monitor.py` külön UDP-csatornán figyeli
 az ESP-t. Nem foglalja el a TCP-konzolt, nem indít motort vagy szervót, és nem tölt
 fel firmware-t. Python 3 standard library szükséges, külön csomag nem kell.
 
 ```sh
-python3 monitor.py --host mini-skidi-v31.local --log /tmp/mini-skidi-debug.log
+python3 monitor.py --host 192.168.4.1 --log /tmp/mini-skidi-debug.log
 ```
 
 Ha a névfeloldás nem működik, `--host <az ESP IP-címe>` használható.
@@ -619,7 +610,7 @@ majd 10 másodpercenként; `SKIDI_DIAG KEEP` 5 másodpercenként. Egyetlen megfi
 Kilépéskor `SKIDI_DIAG STOP` kérést küld. Ha ez elveszik vagy a számítógép leáll,
 30 másodpercnyi megújítás nélküli idő után lejár az ESP megfigyelési munkamenete,
 és megszűnik a periodikus diagnosztikai küldés. A korlátozott helyi eseménytörténet
-megmarad; nincs saját WiFi-hozzáférési pont és nincs folyamatos műsorszórás.
+megmarad; a kérésre indított szerviz-hotspoton nincs folyamatos UDP-műsorszórás.
 
 A fájl sorai: **gazdagép UTC időbélyeg, HOST vagy DEVICE, JSON-kódolt szöveg**.
 A DEVICE szöveg a teljes eredeti eseménysor visszaállítható reprezentációja; a

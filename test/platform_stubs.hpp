@@ -123,7 +123,8 @@ struct NetworkServer {
   bool hasClient() { return false; }
   NetworkClient accept() { return {}; }
 };
-constexpr int WIFI_OFF = 0, WIFI_STA = 1, WL_CONNECTED = 3;
+constexpr int WIFI_OFF = 0, WIFI_STA = 1, WIFI_AP = 2, WL_CONNECTED = 3;
+constexpr int ARDUINO_EVENT_WIFI_AP_START = 10, ARDUINO_EVENT_WIFI_AP_STOP = 11, ARDUINO_EVENT_WIFI_AP_STACONNECTED = 12, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED = 13;
 constexpr int ARDUINO_EVENT_WIFI_STA_DISCONNECTED = 4;
 constexpr int ARDUINO_EVENT_WIFI_STA_START = 5, ARDUINO_EVENT_WIFI_STA_CONNECTED = 6;
 constexpr int ARDUINO_EVENT_WIFI_STA_GOT_IP = 7, ARDUINO_EVENT_WIFI_STA_STOP = 8;
@@ -131,15 +132,18 @@ using WiFiEvent_t = int;
 using wifi_err_reason_t = int;
 using wifi_power_t = int8_t;
 struct WiFiEventInfo_t { struct { uint8_t reason; } wifi_sta_disconnected; };
-struct IPAddress { String toString() const { return "192.0.2.1"; } };
+struct IPAddress { bool ap = false; String toString() const { return ap ? "192.168.4.1" : "192.0.2.1"; } };
 struct FakeWiFi {
   int state = 0, modeValue = 0;
+  unsigned apBegins = 0;
+  bool failApStart = false, failModeAp = false;
   unsigned begins = 0, powerSets = 0, offAttempts = 0, eventRegistrations = 0;
   wifi_power_t txPower = 78;
   bool failPowerSet = false, mismatchPowerReadback = false, failModeOff = false;
   bool hostnameSet = false, autoReconnect = true, persist = true;
   std::string configuredSSID, configuredPassword;
   void (*event)(WiFiEvent_t, WiFiEventInfo_t) = nullptr;
+  struct AccessPoint { bool running = false; bool started() const { return running; } } AP;
   struct Station {
     const char* disconnectReasonName(wifi_err_reason_t reason) { return reason == 36 ? "STA_LEAVING" : "UNKNOWN"; }
   } STA;
@@ -147,9 +151,10 @@ struct FakeWiFi {
     if (mode == WIFI_OFF) {
       ++offAttempts;
       if (failModeOff) return false;
-      state = 0;
+      state = 0; AP.running = false;
     } else {
-      assert(mode == WIFI_STA && hostnameSet);
+      assert((mode == WIFI_STA || mode == WIFI_AP) && hostnameSet);
+      if (mode == WIFI_AP && failModeAp) return false;
     }
     modeValue = mode;
     return true;
@@ -161,8 +166,15 @@ struct FakeWiFi {
   int begin(const char* ssid, const char* password) {
     ++begins; configuredSSID = ssid; configuredPassword = password; return state;
   }
+  bool softAP(const char* ssid, const char* password) {
+    ++apBegins; configuredSSID = ssid; configuredPassword = password;
+    assert(modeValue == WIFI_AP && std::strlen(password) >= 8);
+    AP.running = !failApStart;
+    return !failApStart;
+  }
+  IPAddress softAPIP() { return {true}; }
   bool setTxPower(wifi_power_t power) {
-    assert(begins > powerSets); // Every setting must follow a fresh begin().
+    assert(begins + apBegins > powerSets); // Every setting must follow a fresh begin().
     ++powerSets;
     if (failPowerSet) return false;
     txPower = power;

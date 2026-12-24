@@ -95,7 +95,7 @@ class Log {
     if (WiFi.status() == WL_CONNECTED) WiFi.BSSID(bssid);
     event("%s status=%u rssi=%d channel=%ld bssid=%02x:%02x:%02x:%02x:%02x:%02x ip=%s tx_qdbm=%d sleep=%u disconnects=%lu retries=%lu",
           label, static_cast<unsigned>(WiFi.status()), WiFi.RSSI(), static_cast<long>(WiFi.channel()),
-          bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], WiFi.localIP().toString().c_str(),
+          bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], (WiFi.getMode() == WIFI_AP ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(),
           static_cast<int>(WiFi.getTxPower()), static_cast<unsigned>(WiFi.getSleep()),
           static_cast<unsigned long>(wifiDisconnects_), static_cast<unsigned long>(retries_));
   }

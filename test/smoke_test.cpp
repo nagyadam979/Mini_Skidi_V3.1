@@ -1,4 +1,10 @@
 #include "platform_stubs.hpp"
+// AP tests use fixed non-secret credentials and also run without local secrets.hpp.
+#if __has_include("secrets.hpp")
+#include "secrets.hpp"
+#endif
+#undef MINI_SKIDI_SERVICE_AP_PASSWORD
+#define MINI_SKIDI_SERVICE_AP_PASSWORD "host-test-service"
 #include "../src/main.cpp"
 #include <iostream>
 #include <regex>
@@ -23,8 +29,8 @@ Status status() {
 }
 InboxCounters inboxCounters() { return testInbox.counters(); }
 Stop takeStop() { return testInbox.takeStop(); }
-bool takeCommand(Command& command) { return testInbox.take(command, millis(), testEnabled); }
-bool commandAllowed(uint32_t session) { return testEnabled && testInbox.canRun(session); }
+bool takeCommand(Command& command) { return testInbox.take(command, millis(), testEnabled && testAuthenticated); }
+bool commandAllowed(uint32_t session) { return testEnabled && testAuthenticated && testInbox.canRun(session); }
 void append(const char*, size_t) {}
 void pump() {}
 
@@ -65,17 +71,16 @@ void reset() {
   stopCause = evlog::Other; guardReason = evlog::Fault;
   Console = MirroredConsole();
   ledcFailureLatched = faultInterruptSeen = faultObservedThisLoop = otaInProgress = wirelessReady = false;
-  telnetConnected = wifiDisconnectSeen = bleMotionActive = driveJogActive = false;
+  telnetConnected = bleMotionActive = driveJogActive = false;
   wifiEventsRegistered = false;
+  hotspotRequested = hotspotActive = hotspotStarted = false;
+  hotspotStopAttemptedAtMs = 0;
 #ifdef MINI_SKIDI_BLE_CONSOLE
-  monitorRequested = monitorActive = false;
-  monitorStopAttemptedAtMs = 0;
   ble_console::testInbox = {};
   ble_console::testEnabled = false;
   ble_console::testAuthenticated = true;
   ble_console::testInterval = 24; ble_console::testSupervision = 600; ble_console::testDisconnectReason = -1;
 #endif
-  reportedWifiReason = lastWifiDisconnectReason = 0;
   telnetServer.begins = telnetServer.ends = 0;
   serialInput = telnetInput = {};
   Serial = Stream();
@@ -130,7 +135,7 @@ void diagnosticTests() {
     assert(std::sscanf(packet.text.c_str(), "SKIDI_DIAG boot=%lx seq=%lu ms=%lu %n", &boot, &seq, &ms, &consumed) == 3);
     assert(boot != 0 && seq != 0 && consumed > 0 && packet.text.size() <= 512 && packet.text.back() == '\n');
     assert(packet.text.find('\n') == packet.text.size() - 1);
-    assert(packet.text.find(smoke::WIFI_STA_PASSWORD) == std::string::npos);
+    assert(packet.text.find(smoke::SERVICE_AP_PASSWORD) == std::string::npos);
   }
   udpOutput.clear(); udpControl("SKIDI_DIAG WATCH\n"); Diagnostics.pump(); assert(udpOutput.empty()); // Renewal is not replay.
   udpControl("SKIDI_DIAG STOP\n", 99); Diagnostics.pump();
@@ -219,14 +224,14 @@ void diagnosticTests() {
   clockMs = 2000; failUdpBind = false; Diagnostics.startTransport();
   udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); assert(diagnosticContains("socket_failed") && diagnosticContains("bind_failed"));
 
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless(); Diagnostics.loopEntered();
+  reset(); setup(); command("hotspot on"); serviceNetwork(); Diagnostics.loopEntered();
   udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); udpOutput.clear();
   for (unsigned i = 0; i < 100; ++i) Diagnostics.event("BACKLOG item=%u", i);
   ArduinoOTA.start(); assert(!udpOutput.empty() && udpOutput.front().text.find("OTA_START") != std::string::npos); stopped();
   udpOutput.clear(); clockMs = 300; ArduinoOTA.progress(100, 1000);
   drainDiagnostics(); assert(diagnosticContains("OTA_PROGRESS bytes=100 total=1000 elapsed_ms=300"));
   for (unsigned i = 0; i < 100; ++i) Diagnostics.event("BACKLOG item=%u", i);
-  clockMs = 400; WiFi.event(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, {{36}});
+  clockMs = 400; Diagnostics.wifiEvent(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, 36);
   udpOutput.clear(); clockMs = 1300; ArduinoOTA.error(OTA_CONNECT_ERROR);
   assert(!udpOutput.empty() && udpOutput.front().text.find("OTA_ERROR error=2(CONNECT) phase=transfer") != std::string::npos);
   assert(udpOutput.front().text.find("wifi_reason=36") != std::string::npos);
@@ -247,7 +252,7 @@ void diagnosticTests() {
   Diagnostics.stopTransport(); Diagnostics = diagnostic::Log(); Diagnostics.begin(); Diagnostics.startTransport(); udpOutput.clear();
   udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics(); assert(diagnosticContains("rtc_valid=0"));
 
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   udpControl("SKIDI_DIAG WATCH\n"); drainDiagnostics();
   ArduinoOTA.start(); clockMs = 500; ArduinoOTA.progress(1000, 1000);
   udpOutput.clear(); ArduinoOTA.endCallback(); assert(!udpOutput.empty()); assert(udpOutput.front().text.find("OTA_END") != std::string::npos);
@@ -258,7 +263,7 @@ void diagnosticTests() {
   assert(udpOutput.front().text.find("error=1(BEGIN) phase=prestart bytes=0 total=0 elapsed_ms=0") != std::string::npos);
   stopped();
 
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   for (unsigned i = 0; i < 100; ++i) Diagnostics.event("HISTORY item=%u", i);
   udpControl("SKIDI_DIAG WATCH\n"); // Subscription still pending when the OTA callback runs.
   ArduinoOTA.error(OTA_AUTH_ERROR);
@@ -422,7 +427,7 @@ void levelProbeTests() {
   reset(); command("servo bucket 90"); command("level arm up");
   assert(bucketServo.isActive() && armMotor.isActive() && pinDuty[smoke::PIN_ARM_IN1] == HIGH);
   command("stop all"); stopped();
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   ArduinoOTA.start(); command("level arm up"); stopped(); ArduinoOTA.error(1);
 
   // A running probe refuses new commands and keeps the same 1000 ms cooldown.
@@ -450,55 +455,72 @@ void bleCommand(const char* text) {
   loop();
 }
 
-void monitorModeTests() {
+void hotspotTests() {
   reset(); setup(); loop();
-  assert(ble_console::status().enabled && !monitorActive && !monitorRequested);
-  assert(WiFi.begins == 0 && WiFi.getMode() == WIFI_OFF && ArduinoOTA.handles == 0 && udpSocketCalls == 0);
-  command("monitor on", ConsoleSource::Tcp); loop(); assert(!monitorRequested && WiFi.begins == 0);
-
-  bleCommand("motor left forward");
-  assert(leftMotor.isActive());
-  bleCommand("monitor on");
-  assert(monitorRequested && !monitorActive && WiFi.begins == 0);
-  command("motor right forward");
-  assert(!rightMotor.isActive());
-  clockMs += 500; loop(); stopped();
-  assert(monitorActive && WiFi.begins == 1 && WiFi.eventRegistrations == 1 && ArduinoOTA.begins == 0);
+  command("hotspot on", ConsoleSource::Tcp); loop();
+  assert(!hotspotActive && WiFi.apBegins == 0);
+  command("hotspot invalid"); loop(); assert(!hotspotRequested);
+  ble_console::testAuthenticated = false;
+  bleCommand("hotspot on"); assert(!hotspotRequested);
+  ble_console::testAuthenticated = true;
+  bleCommand("drivejog 50 50 0"); assert(anyMotorActive());
+  bleCommand("hotspot on"); stopped();
+  assert(hotspotActive && hotspotStarted && wirelessReady && WiFi.modeValue == WIFI_AP);
+  assert(WiFi.state != WL_CONNECTED && WiFi.begins == 0 && WiFi.apBegins == 1);
+  assert(WiFi.configuredSSID == smoke::SERVICE_AP_SSID && WiFi.configuredPassword == smoke::SERVICE_AP_PASSWORD);
+  assert(ArduinoOTA.begins == 1 && telnetServer.begins == 1 && udpSocketCalls == 1);
+  const auto handles = ArduinoOTA.handles;
   clockMs += smoke::WIFI_RETRY_INTERVAL_MS; loop();
-  assert(WiFi.begins == 2 && ArduinoOTA.begins == 0 && WiFi.eventRegistrations == 1);
-  WiFi.state = WL_CONNECTED; loop();
-  assert(wirelessReady && telnetServer.begins == 1 && ArduinoOTA.begins == 1 && udpSocketCalls == 1);
-  udpControl("SKIDI_DIAG WATCH\n"); loop(); drainDiagnostics();
-  assert(diagnosticContains("WIFI_CONNECTED"));
-
-  const unsigned otaHandles = ArduinoOTA.handles;
-  bleCommand("motor right forward");
-  assert(rightMotor.isActive() && ArduinoOTA.handles == otaHandles);
-  bleCommand("monitor off");
-  assert(!monitorRequested && monitorActive && ArduinoOTA.handles == otaHandles);
-  WiFi.failModeOff = true;
-  clockMs += 500; loop(); stopped();
-  assert(WiFi.offAttempts == 1 && monitorActive && !wirelessReady);
-  assert(ArduinoOTA.ends == 1 && telnetServer.ends == 1 && udpCloseCalls == 1);
-  loop(); assert(WiFi.offAttempts == 1);
-  WiFi.failModeOff = false;
-  clockMs += MonitorStopRetryMs; loop();
-  assert(!monitorActive && WiFi.getMode() == WIFI_OFF && WiFi.offAttempts == 2);
-
-  bleCommand("monitor on");
-  WiFi.state = WL_CONNECTED; loop();
-  assert(wirelessReady && WiFi.begins == 3 && ArduinoOTA.begins == 2 && WiFi.eventRegistrations == 1);
-  ArduinoOTA.start();
-  bleCommand("monitor off"); assert(monitorRequested && monitorActive && otaInProgress);
-  bleCommand("motor left forward"); stopped();
-  ArduinoOTA.error(OTA_RECEIVE_ERROR);
-  // An intentional switch off clears the parser/client even for a live TCP connection.
+  assert(WiFi.begins == 0 && WiFi.apBegins == 1 && ArduinoOTA.handles > handles);
+  // No STA connection is needed; the AP TCP client remains usable.
   telnetConnected = telnetClient.online = true;
-  telnetInput.length = 5;
-  bleCommand("monitor off");
-  assert(!monitorActive && !telnetConnected && !telnetClient.online && telnetInput.length == 0);
-  assert(ArduinoOTA.ends == 2 && telnetServer.ends == 2 && udpCloseCalls == 2);
+  telnetClient.input = "status\n";
+  loop(); assert(telnetConnected && wirelessReady);
+  udpControl("SKIDI_DIAG WATCH\n"); loop(); drainDiagnostics();
+  assert(diagnosticContains("ip=192.168.4.1"));
+  bleCommand("hotspot on"); assert(WiFi.apBegins == 1);
+  ArduinoOTA.start();
+  bleCommand("hotspot on"); assert(hotspotRequested && hotspotActive);
+  bleCommand("hotspot off"); assert(hotspotRequested && hotspotActive);
+  ArduinoOTA.error(OTA_RECEIVE_ERROR);
+  bleCommand("hotspot off"); assert(!hotspotActive && !wirelessReady);
+  bleCommand("hotspot on"); assert(hotspotActive && wirelessReady && WiFi.begins == 0);
+  // AP loss stops motion and uses a paced AP-only recovery.
+  bleCommand("drivejog 50 50 0"); assert(anyMotorActive());
+  WiFi.AP.running = false; loop(); stopped();
+  assert(!wirelessReady);
+  const auto attempts = WiFi.apBegins;
+  loop(); assert(WiFi.apBegins == attempts);
+  clockMs += smoke::WIFI_RETRY_INTERVAL_MS; loop();
+  assert(wirelessReady && WiFi.apBegins == attempts + 1 && WiFi.begins == 0);
+  WiFi.failModeOff = true;
+  bleCommand("hotspot off");
+  assert(hotspotActive && !wirelessReady);
+  const auto stops = WiFi.offAttempts;
+  loop(); assert(WiFi.offAttempts == stops);
+  WiFi.failModeOff = false; clockMs += HotspotStopRetryMs; loop();
+  assert(!hotspotRequested && !hotspotActive && WiFi.modeValue == WIFI_OFF);
+  bleCommand("hotspot off"); assert(WiFi.offAttempts == stops + 1);
+
+  for (const bool modeFailure : {false, true}) {
+    reset(); setup();
+    WiFi.failApStart = !modeFailure; WiFi.failModeAp = modeFailure;
+    bleCommand("hotspot on");
+    assert(hotspotActive && !hotspotStarted && !wirelessReady && ArduinoOTA.begins == 0 && udpSocketCalls == 0);
+    bleCommand("drivejog 50 50 0"); stopped();
+    const auto starts = WiFi.apBegins;
+    loop(); assert(WiFi.apBegins == starts && WiFi.begins == 0);
+    WiFi.failApStart = WiFi.failModeAp = false;
+    clockMs += smoke::WIFI_RETRY_INTERVAL_MS; loop();
+    assert(wirelessReady && hotspotStarted && WiFi.apBegins == starts + 1 && WiFi.begins == 0);
+  }
+  reset(); setup(); bleCommand("servojog 50 0");
+  failDetach = true;
+  bleCommand("hotspot on");
+  assert(hotspotRequested && !hotspotActive && WiFi.apBegins == 0);
+  failDetach = false; loop(); assert(hotspotActive && wirelessReady);
 }
+
 #endif
 
 // ---- servojog: slow joystick-like rate control of the estimated servo angle ----
@@ -715,10 +737,10 @@ void servoJogTests() {
   reset(); command("servojog 50 50"); faultPinValue = LOW; serviceSafety(); stopped();
   command("servojog 50 50"); stopped(); faultPinValue = HIGH; faultObservedThisLoop = false; serviceSafety();
   command("servojog 50 50"); assert(anyServoActive()); command("stop all");
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   command("servojog 50 50"); assert(anyServoActive());
   ArduinoOTA.start(); stopped(); command("servojog 50 50"); stopped(); ArduinoOTA.error(1); stopped();
-  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); WiFi.state = 0;
+  reset(); wirelessReady = true; WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; command("servojog 50 0"); WiFi.AP.running = false;
   serviceSafety(); stopped();
 
   // BLE: a jog is a BLE motion; its rate deadman equals the BLE signal limit (500 ms), the held
@@ -963,11 +985,11 @@ void servoJogEasingTests() {
   held("servojog 50 50");
   command("servo bucket 60"); assert(bucketServo.isJogging());  // Plain servo command rejected, jog kept.
   command("stop all"); stopped();
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   command("servojog 50 50"); clockMs = 500; serviceSafety(); assert(anyServoActive());
   ArduinoOTA.start(); stopped();
-  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); clockMs = 500; serviceSafety();
-  assert(bucketServo.isJogging()); WiFi.state = 0; serviceSafety(); stopped();
+  reset(); wirelessReady = true; WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; command("servojog 50 0"); clockMs = 500; serviceSafety();
+  assert(bucketServo.isJogging()); WiFi.AP.running = false; serviceSafety(); stopped();
   // An LEDC failure on the exact hold write latches and releases.
   reset(); command("servojog 50 0"); clockMs = 300; command("servojog 0 0"); failWrite = true;
   clockMs = 700; serviceSafety(); assert(ledcFailureLatched); stopped();
@@ -1366,7 +1388,7 @@ void eventLogJogTests() {
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Ota);
   reset(); ledcFailureLatched = true; command("servojog 20 30");
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Ledc);
-  reset(); wirelessReady = true; WiFi.state = 0; command("servojog 20 30");
+  reset(); wirelessReady = true; WiFi.AP.running = false; command("servojog 20 30");
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::WiFiLost);
   reset(); command("motor left forward"); command("servojog 5 6");
   assert(leftMotor.isActive() && bucketServo.isActive() && logOf(evlog::JogRej).empty());
@@ -1416,7 +1438,7 @@ void eventLogJogTests() {
   command("stop all"); assert(releaseCause(0) == evlog::Stop && logOf(evlog::Release).size() == 1);
   reset(); command("servojog 50 50"); faultPinValue = LOW; serviceSafety();
   assert(releaseCause(0) == evlog::FaultStop && releaseCause(1) == evlog::FaultStop);
-  reset(); wirelessReady = true; WiFi.state = WL_CONNECTED; command("servojog 50 0"); WiFi.state = 0; serviceSafety();
+  reset(); wirelessReady = true; WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; command("servojog 50 0"); WiFi.AP.running = false; serviceSafety();
   assert(releaseCause(0) == evlog::Other);
   reset(); command("motor left forward"); command("stop all");  // No servo: no RELEASE, flags say motor.
   assert(logOf(evlog::Release).empty() && logOf(evlog::StopAll).size() == 1 && logOf(evlog::StopAll)[0].a == 2);
@@ -1494,7 +1516,7 @@ void eventLogPersistTests() {
   clockMs = eventLog.lastEventMs + smoke::SERVO_LOG_SAVE_QUIET_MS - 1; loop(); assert(Preferences::blobPuts == 0);
   ++clockMs; loop(); assert(Preferences::blobPuts == 1 && !eventLog.dirty);
   clockMs = 60000; loop(); assert(Preferences::blobPuts == 1);  // Unchanged: not rewritten.
-  reset(); setup(); loop(); wirelessReady = true; WiFi.state = WL_CONNECTED; otaInProgress = true;
+  reset(); setup(); loop(); wirelessReady = true; WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; otaInProgress = true;
   clockMs = 6000; loop(); assert(Preferences::blobPuts == 0);  // OTA counts as busy.
   otaInProgress = false; clockMs = 6100; loop(); assert(Preferences::blobPuts == 1 && logOf(evlog::LoopGap).empty());
 
@@ -1717,7 +1739,7 @@ void bleJogTests() {
   bleCommand("servocal bucket min"); assert(bucketServo.isJogging() && bucketServo.minAngle() >= 92);
   bleCommand("servocal bucket reset"); assert(!bucketServo.isCalibrated() && Preferences::store.empty());
   // A monitor request stops the jog at once, so the transition does not wait for the hold time.
-  bleCommand("monitor on"); assert(monitorRequested && monitorActive && !anyServoActive()); stopped();
+  bleCommand("hotspot on"); assert(hotspotRequested && hotspotActive && !anyServoActive()); stopped();
 
   // While the jog holds a settled position inside the idle interval, link loss, a stop request
   // and a monitor transition still release at once.
@@ -1730,7 +1752,7 @@ void bleJogTests() {
   ble_console::testInbox.requestStop(); loop(); stopped();
   reset(); setup(); loop();
   bleCommand("servojog 50 0"); clockMs = 400; bleCommand("servojog 0 0"); clockMs = 700; loop(); assert(bucketServo.isJogging() && bleMotionActive);
-  bleCommand("monitor on"); assert(monitorRequested && monitorActive && !anyServoActive()); stopped();
+  bleCommand("hotspot on"); assert(hotspotRequested && hotspotActive && !anyServoActive()); stopped();
   // A BLE jog's 200 ms `servojog 0 0` keepalive extends the configured idle deadline.
   reset(); setup(); loop();
   bleCommand("servojog 50 0");
@@ -1792,10 +1814,11 @@ void eventLogBleTests() {
   bleCommand("servojog 50 0"); ble_console::testInbox.requestStop(); loop();
   assert(releaseCause(0) == evlog::Stop && logOf(evlog::StopAll).size() == 1 && logOf(evlog::StopAll)[0].tag == 2);
   reset(); setup(); loop();
-  bleCommand("servojog 50 0"); bleCommand("monitor on");
+  bleCommand("servojog 50 0"); bleCommand("hotspot on");
   assert(releaseCause(0) == evlog::MonitorMode && logOf(evlog::Release).size() == 1);
   reset(); setup(); loop();
-  bleCommand("motor left forward"); bleCommand("monitor on");  // Transition pending until the motor stops.
+  WiFi.failApStart = true;
+  bleCommand("hotspot on");  // A failed AP startup keeps motion blocked until ready/off.
   bleCommand("servojog 10 0");
   assert(logOf(evlog::JogRej).size() == 1 && logOf(evlog::JogRej)[0].tag == evlog::Monitor && logOf(evlog::JogRej)[0].a == 10);
 
@@ -1813,8 +1836,8 @@ void eventLogBleTests() {
 
 int main() {
 #ifdef MINI_SKIDI_BLE_CONSOLE
-  monitorModeTests();
-  std::cout << "PASS: BLE monitor mode, WiFi/UDP/TCP lifecycle, radio-off retry and OTA interlock\n";
+  hotspotTests();
+  std::cout << "PASS: BLE service hotspot, WiFi/UDP/TCP lifecycle, radio-off retry and OTA interlock\n";
   bleJogTests();
   eventLogTests();
   eventLogBleTests();
@@ -1929,52 +1952,34 @@ int main() {
   assert(allOutputsReleased());
 
   reset(); setup(); stopped();
-  assert(clockMs == 0 && WiFi.begins == 1 && !wirelessReady);
-  assert(WiFi.powerSets == 1 && WiFi.txPower == 34);
+  assert(clockMs == 0 && WiFi.apBegins == 0 && !wirelessReady);
+  command("hotspot on"); serviceNetwork();
+  assert(wirelessReady && WiFi.powerSets == 1 && WiFi.txPower == 34 && WiFi.begins == 0);
   input("motor left forward\r"); assert(leftMotor.isActive());
-  WiFi.state = WL_CONNECTED; clockMs = 50; loop();
-  assert(ArduinoOTA.handles == 0 && !wirelessReady);
-  clockMs = 500; loop(); stopped(); assert(wirelessReady && ArduinoOTA.handles == 1);
+  const auto otaWhilePowered = ArduinoOTA.handles;
+  clockMs = 50; loop(); assert(ArduinoOTA.handles == otaWhilePowered);
+  clockMs = 500; loop(); stopped(); assert(ArduinoOTA.handles > otaWhilePowered);
   ArduinoOTA.start(); assert(otaInProgress); command("motor right forward"); stopped();
   ArduinoOTA.error(1); assert(!otaInProgress); stopped();
-  reset(); setup();
-  assert(!WiFi.autoReconnect && !WiFi.persist && WiFi.modeValue == WIFI_STA);
-  assert(WiFi.configuredSSID == smoke::WIFI_STA_SSID && WiFi.configuredPassword == smoke::WIFI_STA_PASSWORD);
-  clockMs = smoke::WIFI_RETRY_INTERVAL_MS - 1; loop(); assert(WiFi.begins == 1);
-  for (unsigned attempt = 1; attempt <= 4; ++attempt) {
-    clockMs = attempt * smoke::WIFI_RETRY_INTERVAL_MS;
-    loop(); assert(!wirelessReady && WiFi.begins == attempt + 1); stopped();
-    assert(WiFi.powerSets == WiFi.begins && WiFi.txPower == smoke::WIFI_TX_POWER_QUARTER_DBM);
-  }
-  input("motor left forward\r"); assert(leftMotor.isActive());
-  const auto retriesBefore = WiFi.begins;
-  clockMs += smoke::WIFI_RETRY_INTERVAL_MS;
-  serviceWireless(); assert(WiFi.begins == retriesBefore); // Even overdue, no radio work powered.
-  serviceSafety(); stopped();
-  WiFi.state = WL_CONNECTED; loop(); assert(wirelessReady);
-  assert(telnetServer.begins == 1 && ArduinoOTA.begins == 1);
-  telnetConnected = true; telnetClient.online = true;
+  telnetConnected = telnetClient.online = true;
   command("motor right forward");
-  telnetInput.length = 5; // Stale partial TCP input must be discarded.
+  telnetInput.length = 5;
   Serial.feed("motor arm up\n");
   const auto startsBeforeLoss = attachCalls;
-  WiFi.state = 0;
-  WiFi.event(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, {{36}});
+  WiFi.AP.running = false;
   loop(); assert(!wirelessReady && !telnetConnected && !telnetClient.online);
   stopped(); assert(attachCalls == startsBeforeLoss && telnetInput.length == 0);
   assert(telnetServer.ends == 1 && ArduinoOTA.ends == 1);
   const auto disconnectedAt = wifiStartedAtMs;
   clockMs = disconnectedAt + smoke::WIFI_RETRY_INTERVAL_MS - 1;
-  loop(); assert(WiFi.begins == retriesBefore);
+  loop(); assert(WiFi.apBegins == 1);
   clockMs = disconnectedAt + smoke::WIFI_RETRY_INTERVAL_MS;
-  loop(); assert(WiFi.begins == retriesBefore + 1);
-  WiFi.state = WL_CONNECTED; loop();
+  loop(); assert(WiFi.apBegins == 2 && WiFi.begins == 0);
   assert(wirelessReady && telnetServer.begins == 2 && ArduinoOTA.begins == 2); stopped();
   for (int i = 0; i < 40; ++i) Console.flush();
-  assert(Serial.output.find("36 (STA_LEAVING)") != std::string::npos);
-  assert(Serial.output.find(smoke::WIFI_STA_PASSWORD) == std::string::npos);
+  assert(Serial.output.find(smoke::SERVICE_AP_PASSWORD) == std::string::npos);
 
-  reset(); WiFi.state = WL_CONNECTED; wirelessReady = true; telnetConnected = true; telnetClient.online = true;
+  reset(); WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; wirelessReady = true; telnetConnected = true; telnetClient.online = true;
   telnetClient.feed("motor right forward\r\n"); serviceTelnet();
   assert(rightMotor.isActive());
   clockMs = 50; serviceSafety(); telnetClient.online = false; serviceTelnet(); stopped();
@@ -2037,14 +2042,14 @@ int main() {
   clockMs = 500; serviceSafety(); stopped();
   reset(); command("servo bucket 90"); faultPinValue = LOW;
   input("servo fork 90\n"); stopped(); assert(attachCalls == 1);
-  reset(); setup(); WiFi.state = WL_CONNECTED; serviceWireless();
+  reset(); setup(); command("hotspot on"); serviceNetwork();
   command("servo bucket 90"); ArduinoOTA.start(); stopped();
   command("servo fork 90"); stopped(); ArduinoOTA.error(1); stopped();
-  reset(); WiFi.state = WL_CONNECTED; wirelessReady = telnetConnected = telnetClient.online = true;
+  reset(); WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; wirelessReady = telnetConnected = telnetClient.online = true;
   telnetClient.feed("servo fork 90\r"); serviceTelnet(); assert(forkServo.isActive());
   telnetClient.online = false; serviceTelnet(); stopped();
-  reset(); WiFi.state = WL_CONNECTED; wirelessReady = true;
-  command("servo bucket 90"); WiFi.state = 0;
+  reset(); WiFi.AP.running = true; WiFi.modeValue = WIFI_AP; wirelessReady = true;
+  command("servo bucket 90"); WiFi.AP.running = false;
   Serial.feed("servo fork 90\n"); loop(); stopped(); assert(attachCalls == 1);
 
   for (int failure = 0; failure < 3; ++failure) {
@@ -2107,10 +2112,10 @@ int main() {
     reset();
     WiFi.failPowerSet = !mismatch;
     WiFi.mismatchPowerReadback = mismatch;
-    setup();
+    setup(); command("hotspot on"); serviceNetwork();
     for (int i = 0; i < 40; ++i) Console.flush();
     assert(Serial.output.find("ERROR WiFi TX power") != std::string::npos);
-    assert(Serial.output.find("TX=failed/78") != std::string::npos);
+    assert(Serial.output.find("actual=78 quarter-dBm") != std::string::npos);
     stopped();
   }
   // BLE shares the parser but keeps powered pulses independent of the link timeout.

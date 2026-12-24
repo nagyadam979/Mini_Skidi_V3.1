@@ -17,16 +17,20 @@ a szerző saját licencével érhető el. Az eredeti firmware: https://github.co
 
 Az alapértelmezett firmware közvetlenül a telefonhoz csatlakozik BLE-n.
 A párosítás és a konzol használata a [telefonos útmutatóban](SMOKE_TEST.md#telefonos-ble)
-van. A `monitor on` BLE- vagy USB-parancs indítja a WiFi-t, az OTA-t, a TCP-konzolt
-és az UDP-hibamonitort. A WiFi és az OTA hitelesítő adatai helyi fájlokban vannak.
+van. A `hotspot on` BLE- vagy USB-parancs indítja a `Mini-Skidi-Service` szerviz-hotspotot,
+az OTA-t, a TCP-konzolt és az UDP-hibamonitort. A robot nem csatlakozik routerhez;
+a normál vezérlés BLE-n működik, a WiFi bekapcsoláskor ki van kapcsolva.
+A hotspot és az OTA külön jelszava helyi fájlokban van.
 
 ```sh
-cp include/secrets.example.hpp include/secrets.hpp   # WiFi SSID/jelszó, OTA-jelszó
+cp include/secrets.example.hpp include/secrets.hpp   # szerviz-hotspot jelszava, OTA-jelszó
 cp secrets.ini.example secrets.ini                   # OTA-feltöltés jelszava (egyezzen az előzővel)
 ```
 
 `include/secrets.hpp` nélkül a BLE és az USB-konzol működéséhez elegendőek az alapbeállítások.
-A WiFi monitor módhoz töltsd ki a hálózati adatokat.
+A hotspothoz állítsd be a `MINI_SKIDI_SERVICE_AP_PASSWORD` értékét (8–63 karakter);
+hiányzó jelszóval a hotspot nem indul el. A webappban a **Diagnosztika → Firmware
+válaszai** résznél kapcsolható be és ki. Csatlakozás után az ESP címe `192.168.4.1`.
 
 ## Androidos BLE-webapp
 
@@ -48,8 +52,6 @@ paranccsal futtatható.
 ```sh
 pio run -t upload                              # BLE-firmware feltöltése USB-n
 pio run -e esp32-c3-supermini-ble-ota -t upload # BLE-firmware frissítése aktív OTA-val
-pio run -e esp32-c3-supermini-smoke -t upload   # automatikusan induló WiFi-s firmware USB-n
-pio run -e esp32-c3-supermini-ota -t upload     # automatikusan induló WiFi-s firmware OTA-n
 python3 test/run_smoke_tests.py                 # natív firmware-teszt (C++17, ASan/UBSan)
 python3 -m unittest test/monitor_test.py        # hibamonitor tesztjei
 ```
