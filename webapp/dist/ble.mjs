@@ -3,11 +3,9 @@ const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const txId = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 const encoder = new TextEncoder();
-export const MOTOR_LEVEL_COUNT = 5;
-export const MOTOR_DUTY_FLOOR_PERCENT = 40;
+export const MOTOR_DUTY_FLOOR_PERCENT = 20;
 export const MOTOR_DEADZONE = 0.08;
-export const DRIVE_PIVOT_TURN_THRESHOLD = 0.95;
-export const DRIVE_PIVOT_FORWARD_LIMIT = 0.45;
+export const DRIVE_CARDINAL_HALF_ANGLE_DEGREES = 10;
 export const DRIVE_FORWARD_INVERTED = true;
 
 export function isAuthenticatedStatus(line) {
@@ -21,25 +19,29 @@ export function driveJogCommand(left, right, arm) {
   return `drivejog ${percent(left)} ${percent(right)} ${percent(arm)}`;
 }
 
-export function motorLevel(position, { levels = MOTOR_LEVEL_COUNT, floorPercent = MOTOR_DUTY_FLOOR_PERCENT, deadzone = MOTOR_DEADZONE } = {}) {
-  const value = Number.isFinite(position) ? Math.max(-1, Math.min(1, position)) : 0;
-  const count = Number.isInteger(levels) ? Math.max(1, levels) : MOTOR_LEVEL_COUNT;
+export function motorLevel(position, { floorPercent = MOTOR_DUTY_FLOOR_PERCENT, deadzone = MOTOR_DEADZONE } = {}) {
   const floor = Number.isFinite(floorPercent) ? Math.max(1, Math.min(100, floorPercent)) : MOTOR_DUTY_FLOOR_PERCENT;
   const dead = Number.isFinite(deadzone) ? Math.max(0, Math.min(.99, deadzone)) : MOTOR_DEADZONE;
-  const magnitude = Math.abs(value);
-  if (magnitude <= dead) return 0;
-  const level = Math.min(count, Math.ceil((magnitude - dead) / (1 - dead) * count));
-  const duty = Math.round(floor + (100 - floor) * (level - 1) / Math.max(1, count - 1));
-  return Math.sign(value) * duty;
+  return sliderRate(position, { floorPercent: floor, deadzone: dead, capPercent: 100 });
 }
 
 export function driveMix(x, y) {
   const axis = (value) => Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
   const turn = axis(x), forward = axis(DRIVE_FORWARD_INVERTED ? -y : y);
-  if (Math.abs(turn) >= DRIVE_PIVOT_TURN_THRESHOLD && Math.abs(forward) <= DRIVE_PIVOT_FORWARD_LIMIT) {
-    const pivot = motorLevel(turn);
-    return { left: pivot, right: -pivot };
+  const angle = Math.atan2(Math.abs(turn), Math.abs(forward));
+  const halfAngle = DRIVE_CARDINAL_HALF_ANGLE_DEGREES * Math.PI / 180;
+  const magnitude = motorLevel(Math.hypot(turn, forward));
+  // Include the exact sector boundary despite floating-point angle rounding.
+  if (angle <= halfAngle + Number.EPSILON) {
+    const straight = Math.sign(forward) * magnitude || 0;
+    return { left: straight, right: straight };
   }
+  if (angle >= Math.PI / 2 - halfAngle - Number.EPSILON) {
+    const pivot = Math.sign(turn) * magnitude || 0;
+    return { left: pivot, right: -pivot || 0 };
+  }
+  // Retain arc steering outside the sectors: leaving a pivot sector can step
+  // one motor to zero. Power is linear in deflection, not across this boundary.
   let left = Math.max(-1, Math.min(1, forward + turn));
   let right = Math.max(-1, Math.min(1, forward - turn));
   if (left * right < 0) {

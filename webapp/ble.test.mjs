@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import * as ble from "./dist/ble.mjs";
-import { BleConsole, DRIVE_FORWARD_INVERTED, DRIVE_PIVOT_FORWARD_LIMIT, DRIVE_PIVOT_TURN_THRESHOLD, DriveJogSender, JogSender, MOTOR_DUTY_FLOOR_PERCENT, MOTOR_LEVEL_COUNT, driveJogCommand, driveMix, motorLevel, parseServoStatus, servoCommand, servoJogCommand, sliderRate } from "./dist/ble.mjs";
+import { BleConsole, DRIVE_CARDINAL_HALF_ANGLE_DEGREES, DRIVE_FORWARD_INVERTED, DriveJogSender, JogSender, MOTOR_DUTY_FLOOR_PERCENT, driveJogCommand, driveMix, motorLevel, parseServoStatus, servoCommand, servoJogCommand, sliderRate } from "./dist/ble.mjs";
 
 const serviceId = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const rxId = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
@@ -983,33 +983,69 @@ test("drive jog command validates, rounds, and clamps signed motor duties", () =
   assert.throws(() => driveJogCommand(NaN, 0, 0));
 });
 
-test("motor levels have a deadzone and five steps from the 40 percent floor to 100", () => {
-  assert.equal(MOTOR_LEVEL_COUNT, 5);
-  assert.equal(MOTOR_DUTY_FLOOR_PERCENT, 40);
-  assert.equal(motorLevel(0.08), 0);
-  assert.equal(motorLevel(0.09), 40);
-  assert.deepEqual([.27, .47, .66, 1].map((x) => motorLevel(x)), [55, 70, 85, 100]);
-  assert.equal(motorLevel(-1), -100);
+test("motor duty is linear above the deadzone and reaches every percent from 20 to 100", () => {
+  assert.equal(MOTOR_DUTY_FLOOR_PERCENT, 20);
+  for (const sign of [-1, 1]) {
+    assert.equal(motorLevel(sign * .079), 0);
+    assert.equal(motorLevel(sign * .08), 0);
+    assert.equal(motorLevel(sign * .081), sign * 20);
+    assert.deepEqual([.09, .27, .47, .66, 1].map((x) => motorLevel(sign * x)), [21, 37, 54, 70, 100].map((x) => sign * x));
+  }
+  const duties = Array.from({ length: 920 }, (_, i) => motorLevel((81 + i) / 1000));
+  assert.deepEqual([...new Set(duties)], Array.from({ length: 81 }, (_, i) => 20 + i));
+  for (let i = 1; i < duties.length; ++i) assert.ok(duties[i] >= duties[i - 1] && duties[i] - duties[i - 1] <= 1);
+  assert.equal(motorLevel(.6, { floorPercent: 60, deadzone: .2 }), 80);
+  assert.equal(motorLevel(.5, { floorPercent: NaN, deadzone: NaN }), 57);
 });
 
-test("drive mixing pivots only in the turn sectors and otherwise prevents counter-rotation", () => {
+test("all four cardinal sectors include plus or minus ten degrees at every tested radius", () => {
   assert.equal(DRIVE_FORWARD_INVERTED, true);
-  assert.deepEqual(driveMix(0, 1), { left: -100, right: -100 });
-  assert.deepEqual(driveMix(0, -1), { left: 100, right: 100 });
+  assert.equal(DRIVE_CARDINAL_HALF_ANGLE_DEGREES, 10);
+  for (const [heading, leftSign, rightSign] of [[0, 1, 1], [90, 1, -1], [180, -1, -1], [270, -1, 1]]) {
+    for (const [radius, duty] of [[.1, 22], [.5, 57], [1, 100]]) {
+      for (const offset of [-10, -9.9, 0, 9.9, 10]) {
+        const angle = (heading + offset) * Math.PI / 180;
+        assert.deepEqual(driveMix(radius * Math.sin(angle), -radius * Math.cos(angle)),
+          { left: leftSign * duty, right: rightSign * duty }, `heading=${heading}, offset=${offset}, radius=${radius}`);
+      }
+      for (const offset of [-10.1, 10.1]) {
+        const angle = (heading + offset) * Math.PI / 180;
+        const { left, right } = driveMix(radius * Math.sin(angle), -radius * Math.cos(angle));
+        assert.ok(left * right >= 0, "outside the lateral sector there must be no counter-rotation");
+        assert.notEqual(Math.abs(left), Math.abs(right), `outside sector: heading=${heading}, offset=${offset}, radius=${radius}`);
+      }
+    }
+  }
+});
+
+test("drive mixing retains arc steering outside the cardinal sectors", () => {
   assert.deepEqual(driveMix(.5, .5), { left: 0, right: -100 });
-  assert.equal(DRIVE_PIVOT_TURN_THRESHOLD, .95);
-  assert.equal(DRIVE_PIVOT_FORWARD_LIMIT, .45);
-  assert.deepEqual(driveMix(1, .45), { left: 100, right: -100 });
-  assert.deepEqual(driveMix(1, -.45), { left: 100, right: -100 });
-  assert.deepEqual(driveMix(-1, .45), { left: -100, right: 100 });
+  assert.deepEqual(driveMix(.2, -.5), { left: 74, right: 39 });
+  assert.deepEqual(driveMix(1, .45), { left: 0, right: -100 });
+  assert.deepEqual(driveMix(1, -.45), { left: 100, right: 0 });
+  assert.deepEqual(driveMix(-1, .45), { left: -100, right: 0 });
   assert.deepEqual(driveMix(1, .46), { left: 0, right: -100 });
   assert.deepEqual(driveMix(1, -.46), { left: 100, right: 0 });
-  assert.deepEqual(driveMix(.95, 0), { left: 100, right: -100 });
-  assert.deepEqual(driveMix(.94, 0), { left: 100, right: 0 });
-  assert.deepEqual(driveMix(-.94, 0), { left: 0, right: 100 });
+  assert.deepEqual(driveMix(.5, 0), { left: 57, right: -57 });
+  assert.deepEqual(driveMix(-.5, 0), { left: -57, right: 57 });
   assert.deepEqual(driveMix(.8, .6), { left: 0, right: -100 });
   assert.deepEqual(driveMix(-.8, .6), { left: -100, right: 0 });
   assert.deepEqual(driveMix(3, 0), { left: 100, right: -100 });
+  assert.deepEqual(driveMix(1, 1), { left: 0, right: -100 });
+});
+
+test("drive mixing and motor duty sanitize non-finite inputs and never produce negative zero", () => {
+  for (const position of [NaN, Infinity, -Infinity, -0, 0, -.08, .08]) assert.equal(motorLevel(position), 0);
+  for (const [x, y] of [[0, 0], [-0, -0], [.08, 0], [0, -.08], [NaN, Infinity]]) {
+    assert.deepEqual(driveMix(x, y), { left: 0, right: 0 });
+  }
+  const inputs = [-Infinity, -3, -1, -.5, -.08, 0, .08, .5, 1, 3, Infinity, NaN];
+  for (const x of inputs) for (const y of inputs) {
+    for (const duty of Object.values(driveMix(x, y))) {
+      assert.ok(Number.isInteger(duty) && duty >= -100 && duty <= 100);
+      assert.equal(Object.is(duty, -0), false);
+    }
+  }
 });
 
 test("DriveJogSender refreshes and sends one zero on release", async () => {
